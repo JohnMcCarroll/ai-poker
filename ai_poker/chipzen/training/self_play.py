@@ -11,52 +11,52 @@ from chipzen import Action, Bot, GameState
 
 # Adjust these imports to match your project layout
 from ChipzenEnv import ChipzenPokerEnv, make_heads_up_holdem_env
-from DQNBot import ChipzenDQNBot, game_state_to_features
+from DQNBot import ChipzenDQNBot, game_state_to_features, ConfigurablePokerNet, load_poker_net
 
 
-class ConfigurablePokerNet(nn.Module):
-    """Feed-forward Q-network for discrete poker actions."""
+# class ConfigurablePokerNet(nn.Module):
+#     """Feed-forward Q-network for discrete poker actions."""
 
-    def __init__(
-        self,
-        input_dim: int,
-        output_dim: int,
-        hidden_dims: Optional[List[int]] = None,
-        dropout_rate: float = 0.1,
-    ):
-        super().__init__()
-        if hidden_dims is None:
-            hidden_dims = [128, 128]
+#     def __init__(
+#         self,
+#         input_dim: int,
+#         output_dim: int,
+#         hidden_dims: Optional[List[int]] = None,
+#         dropout_rate: float = 0.1,
+#     ):
+#         super().__init__()
+#         if hidden_dims is None:
+#             hidden_dims = [128, 128]
 
-        layers: List[nn.Module] = []
-        prev_dim = input_dim
+#         layers: List[nn.Module] = []
+#         prev_dim = input_dim
 
-        for h_dim in hidden_dims:
-            layers.append(nn.Linear(prev_dim, h_dim))
-            layers.append(nn.ReLU())
-            layers.append(nn.BatchNorm1d(h_dim))
-            if dropout_rate > 0.0:
-                layers.append(nn.Dropout(dropout_rate))
-            prev_dim = h_dim
+#         for h_dim in hidden_dims:
+#             layers.append(nn.Linear(prev_dim, h_dim))
+#             layers.append(nn.ReLU())
+#             layers.append(nn.BatchNorm1d(h_dim))
+#             if dropout_rate > 0.0:
+#                 layers.append(nn.Dropout(dropout_rate))
+#             prev_dim = h_dim
 
-        layers.append(nn.Linear(prev_dim, output_dim))
-        self.network = nn.Sequential(*layers)
+#         layers.append(nn.Linear(prev_dim, output_dim))
+#         self.network = nn.Sequential(*layers)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.network(x)
+#     def forward(self, x: torch.Tensor) -> torch.Tensor:
+#         return self.network(x)
 
 
-def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[ConfigurablePokerNet, Dict[str, Any]]:
-    """Load a saved ConfigurablePokerNet checkpoint and metadata."""
-    checkpoint = torch.load(checkpoint_path, map_location=map_location)
-    model = ConfigurablePokerNet(
-        input_dim=checkpoint["state_dim"],
-        output_dim=checkpoint["action_dim"],
-        hidden_dims=checkpoint.get("hidden_dims", [128, 128]),
-    )
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-    return model, checkpoint
+# def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[ConfigurablePokerNet, Dict[str, Any]]:
+#     """Load a saved ConfigurablePokerNet checkpoint and metadata."""
+#     checkpoint = torch.load(checkpoint_path, map_location=map_location)
+#     model = ConfigurablePokerNet(
+#         input_dim=checkpoint["state_dim"],
+#         output_dim=checkpoint["action_dim"],
+#         hidden_dims=checkpoint.get("hidden_dims", [128, 128]),
+#     )
+#     model.load_state_dict(checkpoint["model_state_dict"])
+#     model.eval()
+#     return model, checkpoint
 
 
 class PokerSelfPlayTrainer:
@@ -91,7 +91,7 @@ class PokerSelfPlayTrainer:
         self.batch_size = 64
         self.gamma = 0.99
         self.epsilon = 1.0
-        self.epsilon_decay = 0.999
+        self.epsilon_decay = 0.9999
         self.epsilon_min = 0.05
 
         self.history: Dict[str, List[float]] = {
@@ -132,7 +132,7 @@ class PokerSelfPlayTrainer:
         )
 
     def _sample_opponent(self) -> nn.Module:
-        if random.random() < 0.5 or len(self.opponent_pool) == 0:
+        if random.random() < 0.15 or len(self.opponent_pool) == 0:
             return self.current_agent
         return random.choice(self.opponent_pool)
 
@@ -379,11 +379,15 @@ class PokerSelfPlayTrainer:
 
 
 if __name__ == "__main__":
-    hands_per_opponent = 300
-    trainer = PokerSelfPlayTrainer(state_dim=71, action_dim=3, max_grad_norm=10.0, reward_clip_bb=100.0)
+    # Hyper Params
+    hands_per_opponent = 500
+    state_dim = 71 # num input features
+    hidden_dims = [128, 128]*5
+
+    trainer = PokerSelfPlayTrainer(state_dim=71, action_dim=3, hidden_dims=hidden_dims, max_grad_norm=10.0, reward_clip_bb=100.0)
     trainer.run_training_loop(
         num_episodes=500000,
         hands_per_opponent=hands_per_opponent,
-        snapshot_interval=1000,
+        snapshot_interval=500,
         log_interval=150,
     )

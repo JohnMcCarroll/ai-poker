@@ -30,6 +30,51 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 
+class ConfigurablePokerNet(nn.Module):
+    """Feed-forward Q-network for discrete poker actions."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        hidden_dims: Optional[List[int]] = None,
+        dropout_rate: float = 0.1,
+    ):
+        super().__init__()
+        if hidden_dims is None:
+            hidden_dims = [128, 128]
+
+        layers: List[nn.Module] = []
+        prev_dim = input_dim
+
+        for h_dim in hidden_dims:
+            layers.append(nn.Linear(prev_dim, h_dim))
+            layers.append(nn.ReLU())
+            layers.append(nn.BatchNorm1d(h_dim))
+            if dropout_rate > 0.0:
+                layers.append(nn.Dropout(dropout_rate))
+            prev_dim = h_dim
+
+        layers.append(nn.Linear(prev_dim, output_dim))
+        self.network = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.network(x)
+
+
+def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[ConfigurablePokerNet, Dict[str, Any]]:
+    """Load a saved ConfigurablePokerNet checkpoint and metadata."""
+    checkpoint = torch.load(checkpoint_path, map_location=map_location)
+    model = ConfigurablePokerNet(
+        input_dim=checkpoint["state_dim"],
+        output_dim=checkpoint["action_dim"],
+        hidden_dims=checkpoint.get("hidden_dims", [128, 128]),
+    )
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+    return model, checkpoint
+
+
 def safe_div(numerator: float, denominator: float, default: float = 0.0) -> float:
     """Safely divide two numbers, returning `default` when denominator is zero."""
     if denominator is None or float(denominator) == 0.0:
