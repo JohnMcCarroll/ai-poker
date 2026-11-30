@@ -275,7 +275,7 @@ def _build_game_state(obs: Dict[str, Any], dealer: Any) -> GameState:
     min_raise = int(obs.get("min_raise", 0))
     max_raise = int(obs.get("max_raise", 0))
     pot = int(obs.get("pot", 0))
-    stacks = list(obs.get("stacks", []))
+    stacks = list(dealer.stacks)
     street_commits = list(obs.get("street_commits", []))
     button = int(obs.get("button", 0))
 
@@ -300,13 +300,15 @@ def _build_game_state(obs: Dict[str, Any], dealer: Any) -> GameState:
         "max_raise": max_raise,
         "min_bet": min_raise,
         "max_bet": max_raise,
-        "stack": stacks[seat] if seat < len(stacks) else 0,
-        "stacks": stacks,
+        "your_stack": stacks[seat] if seat < len(stacks) else 0,
+        "opponent_stacks": stacks[1-seat],
         "street_commits": street_commits,
-        "seat": seat,
+        "your_seat": seat,
         "player_id": seat,
-        "button": button,
+        "dealer_seat": button,
         "valid_actions": valid_actions,
+        "action_history": None,    # TODO
+        "hand_number": None        # TODO
     }
 
     try:
@@ -413,9 +415,9 @@ class ChipzenPokerEnv:
 
 
 def make_heads_up_holdem_env(
-    start_stack: int = 1000,
-    small_blind: int = 1,
-    big_blind: int = 3,
+    start_stack: int = 10000,
+    small_blind: int = 50,
+    big_blind: int = 100,
 ) -> ChipzenPokerEnv:
     """Create a heads-up No-Limit Texas Hold'em ChipzenPokerEnv."""
     env = PokerEnv(

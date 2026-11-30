@@ -20,9 +20,33 @@ _PHASE_TO_NUM = {
     "river": 1.0,
 }
 
+_RANK_TO_NUM = {
+    '2': 2 / 14,
+    '3': 3 / 14,
+    '4': 4 / 14,
+    '5': 5 / 14,
+    '6': 6 / 14,
+    '7': 7 / 14,
+    '8': 8 / 14,
+    '9': 9 / 14,
+    'T': 10 / 14,
+    'J': 11 / 14,
+    'Q': 12 / 14,
+    'K': 13 / 14,
+    'A': 14 / 14
+}
+
+_SUIT_TO_NUM = {
+    'c': 0.25,
+    'h': 0.5,
+    'd': 0.75,
+    's': 1.0
+}
+
 
 def game_state_to_features(state: Optional[GameState], state_dim: int) -> np.ndarray:
     """Convert a Chipzen GameState into a fixed-size float32 feature vector."""
+
     if state is None:
         return np.zeros(state_dim, dtype=np.float32)
 
@@ -42,6 +66,24 @@ def game_state_to_features(state: Optional[GameState], state_dim: int) -> np.nda
     board = getattr(state, "board", None) or getattr(state, "community_cards", None) or []
     denom = max(stack + pot, 1.0)
 
+    # hole cards
+    holeOneRank = _RANK_TO_NUM[hole[0][0]]
+    holeTwoRank = _RANK_TO_NUM[hole[1][0]]
+    holeOneSuit = _SUIT_TO_NUM[hole[0][1]]
+    holeTwoSuit = _SUIT_TO_NUM[hole[1][1]]
+
+    # board cards
+    boardOneRank = 0.0 if len(board) < 1 else _RANK_TO_NUM[board[0][0]]
+    boardTwoRank = 0.0 if len(board) < 2 else _RANK_TO_NUM[board[1][0]]
+    boardThreeRank = 0.0 if len(board) < 3 else _RANK_TO_NUM[board[2][0]]
+    boardFourRank = 0.0 if len(board) < 4 else _RANK_TO_NUM[board[3][0]]
+    boardFiveRank = 0.0 if len(board) < 5 else _RANK_TO_NUM[board[4][0]]
+    boardOneSuit = 0.0 if len(board) < 1 else _SUIT_TO_NUM[board[0][1]]
+    boardTwoSuit = 0.0 if len(board) < 2 else _SUIT_TO_NUM[board[1][1]]
+    boardThreeSuit = 0.0 if len(board) < 3 else _SUIT_TO_NUM[board[2][1]]
+    boardFourSuit = 0.0 if len(board) < 4 else _SUIT_TO_NUM[board[3][1]]
+    boardFiveSuit = 0.0 if len(board) < 5 else _SUIT_TO_NUM[board[4][1]]
+
     raw_features = [
         to_call / denom,
         pot / denom,
@@ -49,8 +91,20 @@ def game_state_to_features(state: Optional[GameState], state_dim: int) -> np.nda
         min_raise / denom,
         max_raise / denom,
         stack / denom,
-        len(hole) / 2.0,
-        len(board) / 5.0,
+        holeOneRank,
+        holeTwoRank,
+        holeOneSuit,
+        holeTwoSuit,
+        boardOneRank,
+        boardTwoRank,
+        boardThreeRank,
+        boardFourRank,
+        boardFiveRank,
+        boardOneSuit,
+        boardTwoSuit,
+        boardThreeSuit,
+        boardFourSuit,
+        boardFiveSuit,
     ]
 
     vec = np.zeros(state_dim, dtype=np.float32)
@@ -230,7 +284,7 @@ class PokerSelfPlayTrainer:
         self.batch_size = 64
         self.gamma = 0.99
         self.epsilon = 1.0
-        self.epsilon_decay = 0.995
+        self.epsilon_decay = 0.999
         self.epsilon_min = 0.05
 
         self.history: Dict[str, List[float]] = {
@@ -499,4 +553,4 @@ class PokerSelfPlayTrainer:
 
 if __name__ == "__main__":
     trainer = PokerSelfPlayTrainer(state_dim=8, action_dim=3, max_grad_norm=10.0, reward_clip_bb=50.0)
-    trainer.run_training_loop(num_episodes=5000, snapshot_interval=200, log_interval=50)
+    trainer.run_training_loop(num_episodes=50000, snapshot_interval=500, log_interval=50)
