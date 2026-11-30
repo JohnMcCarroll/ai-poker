@@ -14,15 +14,6 @@ from ChipzenEnv import ChipzenPokerEnv, make_heads_up_holdem_env
 from DQNBot import ChipzenDQNBot, game_state_to_features
 
 
-
-
-
-
-
-
-
-
-
 class ConfigurablePokerNet(nn.Module):
     """Feed-forward Q-network for discrete poker actions."""
 
@@ -68,49 +59,6 @@ def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[Con
     return model, checkpoint
 
 
-# class ChipzenDQNBot(Bot):
-#     """Chipzen Bot backed by a ConfigurablePokerNet Q-network."""
-
-#     def __init__(
-#         self,
-#         model: nn.Module,
-#         state_dim: int,
-#         action_dim: int,
-#         use_epsilon: bool = False,
-#         epsilon: float = 0.0,
-#     ):
-#         self.model = model
-#         self.state_dim = state_dim
-#         self.action_dim = action_dim
-#         self.use_epsilon = use_epsilon
-#         self.epsilon = epsilon
-#         self.last_state_vec: Optional[np.ndarray] = None
-#         self.last_action_idx: Optional[int] = None
-
-#     def decide_with_index(self, state: GameState) -> Tuple[Action, int]:
-#         state_vec = game_state_to_features(state, self.state_dim)
-#         if self.use_epsilon and random.random() < self.epsilon:
-#             action_idx = random.randint(0, self.action_dim - 1)
-#         else:
-#             was_training = self.model.training
-#             self.model.eval()
-#             with torch.no_grad():
-#                 state_tensor = torch.from_numpy(state_vec).unsqueeze(0)
-#                 q_values = self.model(state_tensor)
-#                 action_idx = int(torch.argmax(q_values, dim=1).item())
-#             if was_training:
-#                 self.model.train()
-
-#         action = action_index_to_chipzen(action_idx, state, self.action_dim)
-#         self.last_state_vec = state_vec
-#         self.last_action_idx = action_idx
-#         return action, action_idx
-
-#     def decide(self, state: GameState) -> Action:
-#         action, _ = self.decide_with_index(state)
-#         return action
-
-
 class PokerSelfPlayTrainer:
     """Manages self-play training over ChipzenPokerEnv with stabilized DQN updates."""
 
@@ -134,7 +82,6 @@ class PokerSelfPlayTrainer:
         self.update_target_network()
 
         self.optimizer = optim.Adam(self.current_agent.parameters(), lr=0.001)
-        # 1. Huber / Smooth L1 loss damps outlier TD spikes better than squared MSE
         self.criterion = nn.SmoothL1Loss()
 
         self.opponent_pool: deque[ConfigurablePokerNet] = deque(maxlen=pool_size)
@@ -175,6 +122,20 @@ class PokerSelfPlayTrainer:
         self.opponent_pool.append(snapshot)
         print(f"[Pool Update] Added model snapshot. Total pool size: {len(self.opponent_pool)}")
 
+    def _encode_bot_state(self, bot: ChipzenDQNBot, state: Optional[GameState]) -> np.ndarray:
+        return game_state_to_features(
+            state,
+            self.state_dim,
+            hand_history=bot.hand_history,
+            recent_k=bot.recent_k,
+            opp_stats=bot.opp_stats,
+        )
+
+    def _sample_opponent(self) -> nn.Module:
+        if random.random() < 0.5 or len(self.opponent_pool) == 0:
+            return self.current_agent
+        return random.choice(self.opponent_pool)
+
     def train_step(self) -> Optional[float]:
         if len(self.memory) < self.batch_size:
             return None
@@ -200,7 +161,6 @@ class PokerSelfPlayTrainer:
         loss = self.criterion(state_action_values, target_values)
         self.optimizer.zero_grad()
         loss.backward()
-        # 2. Gradient norm clipping prevents runaway updates on noisy TD targets
         if self.max_grad_norm is not None and self.max_grad_norm > 0:
             torch.nn.utils.clip_grad_norm_(self.current_agent.parameters(), max_norm=self.max_grad_norm)
         self.optimizer.step()
@@ -262,6 +222,7 @@ class PokerSelfPlayTrainer:
     def run_training_loop(
         self,
         num_episodes: int = 500,
+        hands_per_opponent: int = 200,
         snapshot_interval: int = 50,
         target_update_interval: int = 25,
         log_interval: int = 25,
@@ -281,29 +242,35 @@ class PokerSelfPlayTrainer:
         recent_wins: deque[float] = deque(maxlen=50)
         recent_losses: deque[float] = deque(maxlen=50)
 
+        hands_against_current_opp = 0
+        opponent_model: Optional[nn.Module] = None
+        opp_bot: Optional[ChipzenDQNBot] = None
+
+        # Persistent tracker across hands against the same opponent
+        train_bot = ChipzenDQNBot(
+            model=self.current_agent,
+            state_dim=self.state_dim,
+            action_dim=self.action_dim,
+            use_epsilon=True,
+            epsilon=self.epsilon,
+        )
+
         for episode in range(1, num_episodes + 1):
-            if random.random() < 0.5 or len(self.opponent_pool) == 0:
-                opponent_model = self.current_agent
-            else:
-                opponent_model = random.choice(self.opponent_pool)
+            if opponent_model is None or opp_bot is None or hands_against_current_opp >= hands_per_opponent:
+                opponent_model = self._sample_opponent()
+                opp_bot = ChipzenDQNBot(
+                    model=opponent_model,
+                    state_dim=self.state_dim,
+                    action_dim=self.action_dim,
+                    use_epsilon=False,
+                    epsilon=0.0,
+                )
+                hands_against_current_opp = 0
+
+            hands_against_current_opp += 1
+            train_bot.epsilon = self.epsilon
 
             agent_seat = random.randint(0, 1)
-            opponent_seat = 1 - agent_seat
-
-            train_bot = ChipzenDQNBot(
-                model=self.current_agent,
-                state_dim=self.state_dim,
-                action_dim=self.action_dim,
-                use_epsilon=True,
-                epsilon=self.epsilon,
-            )
-            opp_bot = ChipzenDQNBot(
-                model=opponent_model,
-                state_dim=self.state_dim,
-                action_dim=self.action_dim,
-                use_epsilon=False,
-                epsilon=0.0,
-            )
 
             obs, state = cz_env.reset()
             done = [False] * len(obs.get("stacks", [True, True]))
@@ -320,7 +287,7 @@ class PokerSelfPlayTrainer:
                     break
 
                 if pending_state_vec is not None and pending_action_idx is not None:
-                    next_vec = game_state_to_features(state, self.state_dim)
+                    next_vec = self._encode_bot_state(train_bot, state)
                     self.memory.append(
                         (pending_state_vec, pending_action_idx, 0.0, next_vec, 0.0)
                     )
@@ -343,9 +310,8 @@ class PokerSelfPlayTrainer:
 
                 if acting_seat == agent_seat and state_vec is not None and action_idx is not None:
                     if is_hand_done:
-                        next_vec = game_state_to_features(next_state, self.state_dim)
+                        next_vec = self._encode_bot_state(train_bot, next_state)
                         raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
-                        # 3. Normalize terminal payout by big_blind before storing/updating
                         reward_bb = self.normalize_reward(raw_payout, big_blind)
                         episode_reward_bb += reward_bb
                         self.memory.append((state_vec, action_idx, reward_bb, next_vec, 1.0))
@@ -359,7 +325,7 @@ class PokerSelfPlayTrainer:
                 state = next_state
 
             if pending_state_vec is not None and pending_action_idx is not None:
-                next_vec = game_state_to_features(state, self.state_dim)
+                next_vec = self._encode_bot_state(train_bot, state)
                 raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
                 reward_bb = self.normalize_reward(raw_payout, big_blind)
                 episode_reward_bb += reward_bb
@@ -396,6 +362,7 @@ class PokerSelfPlayTrainer:
             if episode % log_interval == 0 or episode == 1:
                 print(
                     f"[Ep {episode:4d}/{num_episodes}] "
+                    f"opp_hand={hands_against_current_opp:3d}/{hands_per_opponent} | "
                     f"roll_reward={rolling_reward_bb:+6.2f}BB | "
                     f"win_rate={rolling_win_rate:4.2f} | "
                     f"loss={rolling_loss:7.3f} | "
@@ -412,5 +379,11 @@ class PokerSelfPlayTrainer:
 
 
 if __name__ == "__main__":
+    hands_per_opponent = 300
     trainer = PokerSelfPlayTrainer(state_dim=71, action_dim=3, max_grad_norm=10.0, reward_clip_bb=100.0)
-    trainer.run_training_loop(num_episodes=50000, snapshot_interval=500, log_interval=50)
+    trainer.run_training_loop(
+        num_episodes=500000,
+        hands_per_opponent=hands_per_opponent,
+        snapshot_interval=1000,
+        log_interval=150,
+    )
