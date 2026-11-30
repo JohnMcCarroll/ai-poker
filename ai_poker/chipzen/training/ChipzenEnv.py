@@ -301,7 +301,7 @@ def _build_game_state(obs: Dict[str, Any], dealer: Any) -> GameState:
         "min_bet": min_raise,
         "max_bet": max_raise,
         "your_stack": stacks[seat] if seat < len(stacks) else 0,
-        "opponent_stacks": stacks[1-seat],
+        "opponent_stacks": [stacks[1-seat]],
         "street_commits": street_commits,
         "your_seat": seat,
         "player_id": seat,

@@ -11,156 +11,16 @@ from chipzen import Action, Bot, GameState
 
 # Adjust these imports to match your project layout
 from ChipzenEnv import ChipzenPokerEnv, make_heads_up_holdem_env
+from DQNBot import ChipzenDQNBot, game_state_to_features
 
 
-_PHASE_TO_NUM = {
-    "preflop": 0.0,
-    "flop": 0.33,
-    "turn": 0.67,
-    "river": 1.0,
-}
-
-_RANK_TO_NUM = {
-    '2': 2 / 14,
-    '3': 3 / 14,
-    '4': 4 / 14,
-    '5': 5 / 14,
-    '6': 6 / 14,
-    '7': 7 / 14,
-    '8': 8 / 14,
-    '9': 9 / 14,
-    'T': 10 / 14,
-    'J': 11 / 14,
-    'Q': 12 / 14,
-    'K': 13 / 14,
-    'A': 14 / 14
-}
-
-_SUIT_TO_NUM = {
-    'c': 0.25,
-    'h': 0.5,
-    'd': 0.75,
-    's': 1.0
-}
 
 
-def game_state_to_features(state: Optional[GameState], state_dim: int) -> np.ndarray:
-    """Convert a Chipzen GameState into a fixed-size float32 feature vector."""
-
-    if state is None:
-        return np.zeros(state_dim, dtype=np.float32)
-
-    pot = float(getattr(state, "pot", 0) or 0)
-    to_call = float(
-        getattr(state, "to_call", None)
-        if getattr(state, "to_call", None) is not None
-        else (getattr(state, "call_amount", 0) or 0)
-    )
-    min_raise = float(getattr(state, "min_raise", 0) or 0)
-    max_raise = float(getattr(state, "max_raise", 0) or 0)
-    stack = float(getattr(state, "stack", 0) or 0)
-    phase = str(getattr(state, "phase", "preflop")).lower()
-    phase_val = _PHASE_TO_NUM.get(phase, 0.5)
-
-    hole = getattr(state, "hole_cards", None) or []
-    board = getattr(state, "board", None) or getattr(state, "community_cards", None) or []
-    denom = max(stack + pot, 1.0)
-
-    # hole cards
-    holeOneRank = _RANK_TO_NUM[hole[0][0]]
-    holeTwoRank = _RANK_TO_NUM[hole[1][0]]
-    holeOneSuit = _SUIT_TO_NUM[hole[0][1]]
-    holeTwoSuit = _SUIT_TO_NUM[hole[1][1]]
-
-    # board cards
-    boardOneRank = 0.0 if len(board) < 1 else _RANK_TO_NUM[board[0][0]]
-    boardTwoRank = 0.0 if len(board) < 2 else _RANK_TO_NUM[board[1][0]]
-    boardThreeRank = 0.0 if len(board) < 3 else _RANK_TO_NUM[board[2][0]]
-    boardFourRank = 0.0 if len(board) < 4 else _RANK_TO_NUM[board[3][0]]
-    boardFiveRank = 0.0 if len(board) < 5 else _RANK_TO_NUM[board[4][0]]
-    boardOneSuit = 0.0 if len(board) < 1 else _SUIT_TO_NUM[board[0][1]]
-    boardTwoSuit = 0.0 if len(board) < 2 else _SUIT_TO_NUM[board[1][1]]
-    boardThreeSuit = 0.0 if len(board) < 3 else _SUIT_TO_NUM[board[2][1]]
-    boardFourSuit = 0.0 if len(board) < 4 else _SUIT_TO_NUM[board[3][1]]
-    boardFiveSuit = 0.0 if len(board) < 5 else _SUIT_TO_NUM[board[4][1]]
-
-    raw_features = [
-        to_call / denom,
-        pot / denom,
-        phase_val,
-        min_raise / denom,
-        max_raise / denom,
-        stack / denom,
-        holeOneRank,
-        holeTwoRank,
-        holeOneSuit,
-        holeTwoSuit,
-        boardOneRank,
-        boardTwoRank,
-        boardThreeRank,
-        boardFourRank,
-        boardFiveRank,
-        boardOneSuit,
-        boardTwoSuit,
-        boardThreeSuit,
-        boardFourSuit,
-        boardFiveSuit,
-    ]
-
-    vec = np.zeros(state_dim, dtype=np.float32)
-    n = min(state_dim, len(raw_features))
-    vec[:n] = np.asarray(raw_features[:n], dtype=np.float32)
-    return vec
 
 
-def _make_raise_action(target_amount: int, min_raise: int, max_raise: int) -> Action:
-    """Construct a raise/bet Action clamped to [min_raise, max_raise]."""
-    clamped = max(min_raise, min(max_raise, int(round(target_amount))))
-    if hasattr(Action, "raise_to"):
-        return Action.raise_to(clamped)
-    if hasattr(Action, "raise_"):
-        return Action.raise_(clamped)
-    return Action(kind="raise", amount=clamped)  # type: ignore[call-arg]
 
 
-def action_index_to_chipzen(action_idx: int, state: GameState, action_dim: int = 3) -> Action:
-    """Map a discrete policy action index onto a legal Chipzen Action for `state`."""
-    valid = [str(a).lower() for a in (getattr(state, "valid_actions", None) or [])]
-    to_call = int(
-        getattr(state, "to_call", None)
-        if getattr(state, "to_call", None) is not None
-        else (getattr(state, "call_amount", 0) or 0)
-    )
-    min_raise = int(getattr(state, "min_raise", 0) or 0)
-    max_raise = int(getattr(state, "max_raise", 0) or 0)
-    pot = int(getattr(state, "pot", 0) or 0)
 
-    can_raise = ("raise" in valid or "bet" in valid) and max_raise > to_call and min_raise > 0
-
-    def passive_action() -> Action:
-        if to_call == 0 and "check" in valid:
-            return Action.check()
-        if "call" in valid:
-            return Action.call()
-        if "check" in valid:
-            return Action.check()
-        return Action.fold()
-
-    if action_idx <= 0:
-        if to_call > 0 and "fold" in valid:
-            return Action.fold()
-        return passive_action()
-
-    if action_idx == 1:
-        return passive_action()
-
-    if can_raise:
-        if action_idx == 2 or action_dim <= 3:
-            return _make_raise_action(min_raise, min_raise, max_raise)
-        target = min_raise + max(0, pot // 2)
-        return _make_raise_action(target, min_raise, max_raise)
-
-    return passive_action()
 
 
 class ConfigurablePokerNet(nn.Module):
@@ -208,47 +68,47 @@ def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[Con
     return model, checkpoint
 
 
-class ChipzenDQNBot(Bot):
-    """Chipzen Bot backed by a ConfigurablePokerNet Q-network."""
+# class ChipzenDQNBot(Bot):
+#     """Chipzen Bot backed by a ConfigurablePokerNet Q-network."""
 
-    def __init__(
-        self,
-        model: nn.Module,
-        state_dim: int,
-        action_dim: int,
-        use_epsilon: bool = False,
-        epsilon: float = 0.0,
-    ):
-        self.model = model
-        self.state_dim = state_dim
-        self.action_dim = action_dim
-        self.use_epsilon = use_epsilon
-        self.epsilon = epsilon
-        self.last_state_vec: Optional[np.ndarray] = None
-        self.last_action_idx: Optional[int] = None
+#     def __init__(
+#         self,
+#         model: nn.Module,
+#         state_dim: int,
+#         action_dim: int,
+#         use_epsilon: bool = False,
+#         epsilon: float = 0.0,
+#     ):
+#         self.model = model
+#         self.state_dim = state_dim
+#         self.action_dim = action_dim
+#         self.use_epsilon = use_epsilon
+#         self.epsilon = epsilon
+#         self.last_state_vec: Optional[np.ndarray] = None
+#         self.last_action_idx: Optional[int] = None
 
-    def decide_with_index(self, state: GameState) -> Tuple[Action, int]:
-        state_vec = game_state_to_features(state, self.state_dim)
-        if self.use_epsilon and random.random() < self.epsilon:
-            action_idx = random.randint(0, self.action_dim - 1)
-        else:
-            was_training = self.model.training
-            self.model.eval()
-            with torch.no_grad():
-                state_tensor = torch.from_numpy(state_vec).unsqueeze(0)
-                q_values = self.model(state_tensor)
-                action_idx = int(torch.argmax(q_values, dim=1).item())
-            if was_training:
-                self.model.train()
+#     def decide_with_index(self, state: GameState) -> Tuple[Action, int]:
+#         state_vec = game_state_to_features(state, self.state_dim)
+#         if self.use_epsilon and random.random() < self.epsilon:
+#             action_idx = random.randint(0, self.action_dim - 1)
+#         else:
+#             was_training = self.model.training
+#             self.model.eval()
+#             with torch.no_grad():
+#                 state_tensor = torch.from_numpy(state_vec).unsqueeze(0)
+#                 q_values = self.model(state_tensor)
+#                 action_idx = int(torch.argmax(q_values, dim=1).item())
+#             if was_training:
+#                 self.model.train()
 
-        action = action_index_to_chipzen(action_idx, state, self.action_dim)
-        self.last_state_vec = state_vec
-        self.last_action_idx = action_idx
-        return action, action_idx
+#         action = action_index_to_chipzen(action_idx, state, self.action_dim)
+#         self.last_state_vec = state_vec
+#         self.last_action_idx = action_idx
+#         return action, action_idx
 
-    def decide(self, state: GameState) -> Action:
-        action, _ = self.decide_with_index(state)
-        return action
+#     def decide(self, state: GameState) -> Action:
+#         action, _ = self.decide_with_index(state)
+#         return action
 
 
 class PokerSelfPlayTrainer:
