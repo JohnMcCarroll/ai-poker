@@ -412,5 +412,5 @@ class PokerSelfPlayTrainer:
 
 
 if __name__ == "__main__":
-    trainer = PokerSelfPlayTrainer(state_dim=8, action_dim=3, max_grad_norm=10.0, reward_clip_bb=50.0)
+    trainer = PokerSelfPlayTrainer(state_dim=71, action_dim=3, max_grad_norm=10.0, reward_clip_bb=100.0)
     trainer.run_training_loop(num_episodes=50000, snapshot_interval=500, log_interval=50)

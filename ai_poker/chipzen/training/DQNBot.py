@@ -24,6 +24,238 @@ ACT_CALL = 2
 ACT_BET_RAISE = 3
 
 
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+
+def safe_div(numerator: float, denominator: float, default: float = 0.0) -> float:
+    """Safely divide two numbers, returning `default` when denominator is zero."""
+    if denominator is None or float(denominator) == 0.0:
+        return float(default)
+    return float(numerator) / float(denominator)
+
+
+@dataclass
+class OpponentStatsTracker:
+    """Tracks cumulative opponent poker counters across hands and computes normalized stats."""
+
+    counters: Dict[str, float] = field(
+        default_factory=lambda: {
+            "num_hands": 0.0,
+            "vpip_hands": 0.0,
+            "vpip_marked_this_hand": 0.0,
+            "pfr_hands": 0.0,
+            "pfr_marked_this_hand": 0.0,
+            "3bet_hands": 0.0,
+            "3bet_opportunities": 0.0,
+            "3bet_opp_marked_this_hand": 0.0,
+            "3bet_marked_this_hand": 0.0,
+            "wtsd_hands": 0.0,
+            "wtsd_marked_this_hand": 0.0,
+            "wtsd_win_hands": 0.0,
+            "wwsf_hands": 0.0,
+            "wwsf_marked_this_hand": 0.0,
+            "saw_flop_hands": 0.0,
+            "saw_flop_marked_this_hand": 0.0,
+            "agg_bets": 0.0,
+            "agg_raises": 0.0,
+            "agg_calls": 0.0,
+            "cbet_hands": 0.0,
+            "cbet_opportunities": 0.0,
+            "cbet_opp_marked_this_hand": 0.0,
+            "cbet_marked_this_hand": 0.0,
+            "donk_hands": 0.0,
+            "donk_opportunities": 0.0,
+            "donk_opp_marked_this_hand": 0.0,
+            "donk_marked_this_hand": 0.0,
+            "checkraise_hands": 0.0,
+            "checkraise_opportunities": 0.0,
+            "checkraise_opp_marked_this_hand": 0.0,
+            "checkraise_marked_this_hand": 0.0,
+            # Per-hand helper flags
+            "opp_checked_this_street": 0.0,
+            "opp_was_pfr_raiser": 0.0,
+            "opp_was_last_agg_this_street": 0.0,
+            "last_street_idx": -1.0,
+        }
+    )
+
+    def reset_all(self) -> None:
+        """Reset all cumulative and per-hand opponent counters."""
+        self.__init__()
+
+    def start_new_hand(self) -> None:
+        """Increment hand count and clear per-hand flags for a new hand."""
+        s = self.counters
+        s["num_hands"] += 1.0
+        for key in (
+            "vpip_marked_this_hand",
+            "pfr_marked_this_hand",
+            "3bet_opp_marked_this_hand",
+            "3bet_marked_this_hand",
+            "wtsd_marked_this_hand",
+            "wwsf_marked_this_hand",
+            "saw_flop_marked_this_hand",
+            "cbet_opp_marked_this_hand",
+            "cbet_marked_this_hand",
+            "donk_opp_marked_this_hand",
+            "donk_marked_this_hand",
+            "checkraise_opp_marked_this_hand",
+            "checkraise_marked_this_hand",
+            "opp_checked_this_street",
+            "opp_was_pfr_raiser",
+            "opp_was_last_agg_this_street",
+        ):
+            s[key] = 0.0
+        s["last_street_idx"] = -1.0
+
+    def on_street_change(self, phase_id: int) -> None:
+        """Update street-level flags when advancing to a new betting street."""
+        s = self.counters
+        if phase_id != int(s["last_street_idx"]):
+            s["last_street_idx"] = float(phase_id)
+            s["opp_checked_this_street"] = 0.0
+            s["opp_was_last_agg_this_street"] = 0.0
+
+            # Flop reached: opponent saw the flop if hand is active on flop+
+            if phase_id >= 1 and s["saw_flop_marked_this_hand"] == 0.0:
+                s["saw_flop_hands"] += 1.0
+                s["saw_flop_marked_this_hand"] = 1.0
+
+    def record_opponent_action(
+        self,
+        phase_id: int,
+        action_type: str,  # "check", "call", "bet", "raise"
+        facing_bet_or_raise: bool = False,
+        facing_open_raise: bool = False,
+        is_first_to_act_on_street: bool = False,
+    ) -> None:
+        """Update counters when an opponent action is observed."""
+        s = self.counters
+        self.on_street_change(phase_id)
+        act = action_type.lower()
+
+        if act == "check":
+            s["opp_checked_this_street"] = 1.0
+            if facing_bet_or_raise and s["checkraise_opp_marked_this_hand"] == 0.0:
+                s["checkraise_opportunities"] += 1.0
+                s["checkraise_opp_marked_this_hand"] = 1.0
+
+        elif act == "call":
+            s["agg_calls"] += 1.0
+            if phase_id == 0 and s["vpip_marked_this_hand"] == 0.0:
+                s["vpip_hands"] += 1.0
+                s["vpip_marked_this_hand"] = 1.0
+
+        elif act in {"bet", "raise"}:
+            if act == "bet":
+                s["agg_bets"] += 1.0
+            else:
+                s["agg_raises"] += 1.0
+
+            if phase_id == 0:
+                if s["vpip_marked_this_hand"] == 0.0:
+                    s["vpip_hands"] += 1.0
+                    s["vpip_marked_this_hand"] = 1.0
+                if act == "raise":
+                    if s["pfr_marked_this_hand"] == 0.0:
+                        s["pfr_hands"] += 1.0
+                        s["pfr_marked_this_hand"] = 1.0
+                    s["opp_was_pfr_raiser"] = 1.0
+                    if facing_open_raise:
+                        if s["3bet_opp_marked_this_hand"] == 0.0:
+                            s["3bet_opportunities"] += 1.0
+                            s["3bet_opp_marked_this_hand"] = 1.0
+                        if s["3bet_marked_this_hand"] == 0.0:
+                            s["3bet_hands"] += 1.0
+                            s["3bet_marked_this_hand"] = 1.0
+
+            elif phase_id == 1:  # Flop
+                if s["opp_was_pfr_raiser"] > 0.0:
+                    if s["cbet_opp_marked_this_hand"] == 0.0:
+                        s["cbet_opportunities"] += 1.0
+                        s["cbet_opp_marked_this_hand"] = 1.0
+                    if s["cbet_marked_this_hand"] == 0.0:
+                        s["cbet_hands"] += 1.0
+                        s["cbet_marked_this_hand"] = 1.0
+
+                if is_first_to_act_on_street and s["opp_was_pfr_raiser"] == 0.0:
+                    if s["donk_opp_marked_this_hand"] == 0.0:
+                        s["donk_opportunities"] += 1.0
+                        s["donk_opp_marked_this_hand"] = 1.0
+                    if s["donk_marked_this_hand"] == 0.0:
+                        s["donk_hands"] += 1.0
+                        s["donk_marked_this_hand"] = 1.0
+
+            if act == "raise" and s["opp_checked_this_street"] > 0.0:
+                if s["checkraise_opp_marked_this_hand"] == 0.0:
+                    s["checkraise_opportunities"] += 1.0
+                    s["checkraise_opp_marked_this_hand"] = 1.0
+                if s["checkraise_marked_this_hand"] == 0.0:
+                    s["checkraise_hands"] += 1.0
+                    s["checkraise_marked_this_hand"] = 1.0
+
+            s["opp_was_last_agg_this_street"] = 1.0
+
+    def record_hand_outcome(
+        self,
+        reached_showdown: bool = False,
+        opp_won_hand: bool = False,
+    ) -> None:
+        """Update end-of-hand showdown and win-when-saw-flop stats."""
+        s = self.counters
+        if reached_showdown and s["wtsd_marked_this_hand"] == 0.0:
+            s["wtsd_hands"] += 1.0
+            s["wtsd_marked_this_hand"] = 1.0
+            if opp_won_hand:
+                s["wtsd_win_hands"] += 1.0
+
+        if opp_won_hand and s["saw_flop_marked_this_hand"] > 0.0 and s["wwsf_marked_this_hand"] == 0.0:
+            s["wwsf_hands"] += 1.0
+            s["wwsf_marked_this_hand"] = 1.0
+
+    def compute_stats_dict(self) -> Dict[str, float]:
+        """Return the opponent statistics dictionary matching the requested keys."""
+        s = self.counters
+        return {
+            "VPIP": safe_div(s["vpip_hands"], s["num_hands"]),
+            "PFR": safe_div(s["pfr_hands"], s["num_hands"]),
+            "3BET": safe_div(s["3bet_hands"], s["3bet_opportunities"]),
+            "WTSD": safe_div(s["wtsd_hands"], s["num_hands"]),
+            "W$SD": safe_div(s["wtsd_win_hands"], s.get("wtsd_hands", 0.0)),
+            "WWSF": safe_div(s["wwsf_hands"], s["saw_flop_hands"]),
+            "AF": safe_div(s["agg_bets"] + s["agg_raises"], s["agg_calls"]),
+            "CBET%": safe_div(s["cbet_hands"], s["cbet_opportunities"]),
+            "DONK%": safe_div(s["donk_hands"], s["donk_opportunities"]),
+            "CHECKRAISE%": safe_div(s["checkraise_hands"], s["checkraise_opportunities"]),
+        }
+
+    def to_feature_vector(self) -> np.ndarray:
+        """Encode the 10 opponent stats (plus sample-size confidence) as float32 features."""
+        stats = self.compute_stats_dict()
+        af_scaled = min(stats["AF"] / 5.0, 1.0)
+        sample_conf = min(self.counters["num_hands"] / 50.0, 1.0)
+
+        return np.array(
+            [
+                stats["VPIP"],
+                stats["PFR"],
+                stats["3BET"],
+                stats["WTSD"],
+                stats["W$SD"],
+                stats["WWSF"],
+                af_scaled,
+                stats["CBET%"],
+                stats["DONK%"],
+                stats["CHECKRAISE%"],
+                sample_conf,
+            ],
+            dtype=np.float32,
+        )
+
+
 @dataclass(slots=True)
 class ActionRecord:
     """Compact numeric record of a single action within the current hand."""
@@ -200,6 +432,7 @@ def game_state_to_features(
     state_dim: int,
     hand_history: Optional[List[Any]] = None,
     recent_k: int = 8,
+    opp_stats: Optional[OpponentStatsTracker] = None,
 ) -> np.ndarray:
     """Convert a Chipzen GameState (and optional tracked hand history) into a float32 vector."""
     if state is None:
@@ -257,6 +490,9 @@ def game_state_to_features(
         hist_features = encode_action_history(hand_history, recent_k=recent_k)
         raw_features.extend(float(x) for x in hist_features)
 
+    if opp_stats is not None:
+        raw_features.extend(float(x) for x in opp_stats.to_feature_vector())
+
     vec = np.zeros(state_dim, dtype=np.float32)
     n = min(state_dim, len(raw_features))
     vec[:n] = np.asarray(raw_features[:n], dtype=np.float32)
@@ -293,9 +529,12 @@ class ChipzenDQNBot(Bot):
         self._post_action_opp_stack: Optional[int] = None
         self._table_total_chips: float = 1.0
 
+        self.opp_stats = OpponentStatsTracker()
+
     def reset_hand_history(self) -> None:
         """Explicitly clear tracked history at the start of a new hand."""
         self.hand_history.clear()
+        self.opp_stats.start_new_hand()
         self._tracked_hand_key = None
         self._last_phase_id = -1
         self._post_action_pot = None
@@ -347,6 +586,7 @@ class ChipzenDQNBot(Bot):
                         amount_norm=to_call / self._table_total_chips,
                     )
                 )
+                self.opp_stats.record_opponent_action(phase_id, "raise")   # TODO: need action_type?
         else:
             # Infer what the opponent did since our previous turn
             opp_contrib = 0
@@ -364,6 +604,7 @@ class ChipzenDQNBot(Bot):
                         amount_norm=0.0,
                     )
                 )
+                self.opp_stats.record_opponent_action(phase_id, "check")
             elif opp_contrib > 0:
                 action_code = ACT_BET_RAISE if to_call > 0 else ACT_CALL
                 self.hand_history.append(
@@ -374,6 +615,7 @@ class ChipzenDQNBot(Bot):
                         amount_norm=opp_contrib / self._table_total_chips,
                     )
                 )
+                self.opp_stats.record_opponent_action(phase_id, "raise")
 
         self._last_phase_id = phase_id
 
@@ -434,6 +676,7 @@ class ChipzenDQNBot(Bot):
             self.state_dim,
             hand_history=self.hand_history,
             recent_k=self.recent_k,
+            opp_stats=self.opp_stats
         )
 
         if self.use_epsilon and random.random() < self.epsilon:
