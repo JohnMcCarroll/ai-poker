@@ -11,52 +11,7 @@ from chipzen import Action, Bot, GameState
 
 # Adjust these imports to match your project layout
 from ChipzenEnv import ChipzenPokerEnv, make_heads_up_holdem_env
-from DQNBot import ChipzenDQNBot, game_state_to_features, ConfigurablePokerNet, load_poker_net
-
-
-# class ConfigurablePokerNet(nn.Module):
-#     """Feed-forward Q-network for discrete poker actions."""
-
-#     def __init__(
-#         self,
-#         input_dim: int,
-#         output_dim: int,
-#         hidden_dims: Optional[List[int]] = None,
-#         dropout_rate: float = 0.1,
-#     ):
-#         super().__init__()
-#         if hidden_dims is None:
-#             hidden_dims = [128, 128]
-
-#         layers: List[nn.Module] = []
-#         prev_dim = input_dim
-
-#         for h_dim in hidden_dims:
-#             layers.append(nn.Linear(prev_dim, h_dim))
-#             layers.append(nn.ReLU())
-#             layers.append(nn.BatchNorm1d(h_dim))
-#             if dropout_rate > 0.0:
-#                 layers.append(nn.Dropout(dropout_rate))
-#             prev_dim = h_dim
-
-#         layers.append(nn.Linear(prev_dim, output_dim))
-#         self.network = nn.Sequential(*layers)
-
-#     def forward(self, x: torch.Tensor) -> torch.Tensor:
-#         return self.network(x)
-
-
-# def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[ConfigurablePokerNet, Dict[str, Any]]:
-#     """Load a saved ConfigurablePokerNet checkpoint and metadata."""
-#     checkpoint = torch.load(checkpoint_path, map_location=map_location)
-#     model = ConfigurablePokerNet(
-#         input_dim=checkpoint["state_dim"],
-#         output_dim=checkpoint["action_dim"],
-#         hidden_dims=checkpoint.get("hidden_dims", [128, 128]),
-#     )
-#     model.load_state_dict(checkpoint["model_state_dict"])
-#     model.eval()
-#     return model, checkpoint
+from DQNBot import ChipzenDQNBot, game_state_to_features, ConfigurablePokerNet, load_poker_net, INPUT_DIM, ACTION_DIM, HIDDEN_DIMS
 
 
 class PokerSelfPlayTrainer:
@@ -67,21 +22,24 @@ class PokerSelfPlayTrainer:
         state_dim: int,
         action_dim: int,
         hidden_dims: Optional[List[int]] = None,
-        pool_size: int = 5,
-        max_grad_norm: float = 10.0,
-        reward_clip_bb: Optional[float] = 50.0,
+        pool_size: int = 10,
+        max_grad_norm: float = 1.0,
+        reward_clip_bb: Optional[float] = 100.0,
+        tau: float = 0.005,
+        lr: float = 3e-4,
     ):
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.hidden_dims = hidden_dims if hidden_dims is not None else [128, 128]
         self.max_grad_norm = max_grad_norm
         self.reward_clip_bb = reward_clip_bb
+        self.tau = tau
 
         self.current_agent = ConfigurablePokerNet(state_dim, action_dim, self.hidden_dims)
         self.target_agent = ConfigurablePokerNet(state_dim, action_dim, self.hidden_dims)
         self.update_target_network()
 
-        self.optimizer = optim.Adam(self.current_agent.parameters(), lr=0.001)
+        self.optimizer = optim.Adam(self.current_agent.parameters(), lr=lr)
         self.criterion = nn.SmoothL1Loss()
 
         self.opponent_pool: deque[ConfigurablePokerNet] = deque(maxlen=pool_size)
@@ -111,8 +69,11 @@ class PokerSelfPlayTrainer:
             reward_bb = max(-self.reward_clip_bb, min(self.reward_clip_bb, reward_bb))
         return reward_bb
 
-    def update_target_network(self) -> None:
-        self.target_agent.load_state_dict(self.current_agent.state_dict())
+    def update_target_network(self, tau: Optional[float] = None) -> None:
+        blend = self.tau if tau is None else tau
+        with torch.no_grad():
+            for target_param, param in zip(self.target_agent.parameters(), self.current_agent.parameters()):
+                target_param.data.mul_(1.0 - blend).add_(param.data, alpha=blend)
         self.target_agent.eval()
 
     def _snapshot_to_pool(self) -> None:
@@ -132,7 +93,7 @@ class PokerSelfPlayTrainer:
         )
 
     def _sample_opponent(self) -> nn.Module:
-        if random.random() < 0.15 or len(self.opponent_pool) == 0:
+        if random.random() < 0.0 or len(self.opponent_pool) == 0:
             return self.current_agent
         return random.choice(self.opponent_pool)
 
@@ -153,17 +114,23 @@ class PokerSelfPlayTrainer:
         q_values = self.current_agent(states_t)
         state_action_values = q_values.gather(1, actions_t.unsqueeze(1)).squeeze(1)
 
+        # Double DQN target + physical stack bound clamp
+        self.current_agent.eval()
         with torch.no_grad():
-            next_q_values = self.target_agent(next_states_t)
-            max_next_q_values = torch.max(next_q_values, dim=1)[0]
-            target_values = rewards_t + (self.gamma * max_next_q_values * (1.0 - dones_t))
+            next_actions = torch.argmax(self.current_agent(next_states_t), dim=1, keepdim=True)
+            next_q_values = self.target_agent(next_states_t).gather(1, next_actions).squeeze(1)
+            target_values = rewards_t + (self.gamma * next_q_values * (1.0 - dones_t))
+            target_values = torch.clamp(target_values, -self.reward_clip_bb, self.reward_clip_bb)
 
+        self.current_agent.train()
         loss = self.criterion(state_action_values, target_values)
         self.optimizer.zero_grad()
         loss.backward()
         if self.max_grad_norm is not None and self.max_grad_norm > 0:
             torch.nn.utils.clip_grad_norm_(self.current_agent.parameters(), max_norm=self.max_grad_norm)
         self.optimizer.step()
+        # Soft Polyak target update after every gradient step
+        self.update_target_network()
         return float(loss.item())
 
     def save_model(self, output_path: str = "checkpoints/poker_dqn_final.pt") -> str:
@@ -221,10 +188,10 @@ class PokerSelfPlayTrainer:
 
     def run_training_loop(
         self,
-        num_episodes: int = 500,
-        hands_per_opponent: int = 200,
-        snapshot_interval: int = 50,
-        target_update_interval: int = 25,
+        num_episodes: int = 500,            # episode is a match against one opponent
+        hands_per_opponent: int = 200,      # num hands played per match
+        snapshot_interval: int = 5,         # save target network to opponent pool every X episodes
+        target_update_interval: int = 100,  # target network update per X hands
         log_interval: int = 25,
         small_blind: int = 50,
         big_blind: int = 100,
@@ -256,122 +223,124 @@ class PokerSelfPlayTrainer:
         )
 
         for episode in range(1, num_episodes + 1):
-            if opponent_model is None or opp_bot is None or hands_against_current_opp >= hands_per_opponent:
-                opponent_model = self._sample_opponent()
-                opp_bot = ChipzenDQNBot(
-                    model=opponent_model,
-                    state_dim=self.state_dim,
-                    action_dim=self.action_dim,
-                    use_epsilon=False,
-                    epsilon=0.0,
-                )
-                hands_against_current_opp = 0
+            # if opponent_model is None or opp_bot is None:# or hands_against_current_opp >= hands_per_opponent:
+            opponent_model = self._sample_opponent()
+            opp_bot = ChipzenDQNBot(
+                model=opponent_model,
+                state_dim=self.state_dim,
+                action_dim=self.action_dim,
+                use_epsilon=False,
+                epsilon=0.0,
+            )
+            hands_against_current_opp = 0
 
-            hands_against_current_opp += 1
-            train_bot.epsilon = self.epsilon
+            for _ in range(hands_per_opponent):
 
-            agent_seat = random.randint(0, 1)
+                hands_against_current_opp += 1
+                train_bot.epsilon = self.epsilon
 
-            obs, state = cz_env.reset()
-            done = [False] * len(obs.get("stacks", [True, True]))
-            payouts = [0] * len(done)
+                agent_seat = random.randint(0, 1)
 
-            pending_state_vec: Optional[np.ndarray] = None
-            pending_action_idx: Optional[int] = None
-            episode_reward_bb = 0.0
-            episode_losses: List[float] = []
+                obs, state = cz_env.reset()
+                done = [False] * len(obs.get("stacks", [True, True]))
+                payouts = [0] * len(done)
 
-            while not all(done):
-                acting_seat = obs.get("action", -1)
-                if acting_seat < 0 or state is None:
-                    break
+                pending_state_vec: Optional[np.ndarray] = None
+                pending_action_idx: Optional[int] = None
+                episode_reward_bb = 0.0
+                episode_losses: List[float] = []
 
-                if pending_state_vec is not None and pending_action_idx is not None:
-                    next_vec = self._encode_bot_state(train_bot, state)
-                    self.memory.append(
-                        (pending_state_vec, pending_action_idx, 0.0, next_vec, 0.0)
-                    )
-                    loss_val = self.train_step()
-                    if loss_val is not None:
-                        episode_losses.append(loss_val)
-                    pending_state_vec = None
-                    pending_action_idx = None
+                while not all(done):
+                    acting_seat = obs.get("action", -1)
+                    if acting_seat < 0 or state is None:
+                        break
 
-                if acting_seat == agent_seat:
-                    action, action_idx = train_bot.decide_with_index(state)
-                    state_vec = train_bot.last_state_vec
-                else:
-                    action = opp_bot.decide(state)
-                    action_idx = None
-                    state_vec = None
-
-                obs, next_state, payouts, done = cz_env.step_action(action)
-                is_hand_done = float(all(done))
-
-                if acting_seat == agent_seat and state_vec is not None and action_idx is not None:
-                    if is_hand_done:
-                        next_vec = self._encode_bot_state(train_bot, next_state)
-                        raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
-                        reward_bb = self.normalize_reward(raw_payout, big_blind)
-                        episode_reward_bb += reward_bb
-                        self.memory.append((state_vec, action_idx, reward_bb, next_vec, 1.0))
+                    if pending_state_vec is not None and pending_action_idx is not None:
+                        next_vec = self._encode_bot_state(train_bot, state)
+                        self.memory.append(
+                            (pending_state_vec, pending_action_idx, 0.0, next_vec, 0.0)
+                        )
                         loss_val = self.train_step()
                         if loss_val is not None:
                             episode_losses.append(loss_val)
+                        pending_state_vec = None
+                        pending_action_idx = None
+
+                    if acting_seat == agent_seat:
+                        action, action_idx = train_bot.decide_with_index(state)
+                        state_vec = train_bot.last_state_vec
                     else:
-                        pending_state_vec = state_vec
-                        pending_action_idx = action_idx
+                        action = opp_bot.decide(state)
+                        action_idx = None
+                        state_vec = None
 
-                state = next_state
+                    obs, next_state, payouts, done = cz_env.step_action(action)
+                    is_hand_done = float(all(done))
 
-            if pending_state_vec is not None and pending_action_idx is not None:
-                next_vec = self._encode_bot_state(train_bot, state)
-                raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
-                reward_bb = self.normalize_reward(raw_payout, big_blind)
-                episode_reward_bb += reward_bb
-                self.memory.append((pending_state_vec, pending_action_idx, reward_bb, next_vec, 1.0))
-                loss_val = self.train_step()
-                if loss_val is not None:
-                    episode_losses.append(loss_val)
+                    if acting_seat == agent_seat and state_vec is not None and action_idx is not None:
+                        if is_hand_done:
+                            next_vec = self._encode_bot_state(train_bot, next_state)
+                            raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
+                            reward_bb = self.normalize_reward(raw_payout, big_blind)
+                            episode_reward_bb += reward_bb
+                            self.memory.append((state_vec, action_idx, reward_bb, next_vec, 1.0))
+                            loss_val = self.train_step()
+                            if loss_val is not None:
+                                episode_losses.append(loss_val)
+                        else:
+                            pending_state_vec = state_vec
+                            pending_action_idx = action_idx
 
-            mean_ep_loss = float(np.mean(episode_losses)) if episode_losses else 0.0
-            recent_rewards_bb.append(episode_reward_bb)
-            recent_wins.append(1.0 if episode_reward_bb > 0 else 0.0)
-            if episode_losses:
-                recent_losses.append(mean_ep_loss)
+                    state = next_state
 
-            rolling_reward_bb = float(np.mean(recent_rewards_bb))
-            rolling_win_rate = float(np.mean(recent_wins))
-            rolling_loss = float(np.mean(recent_losses)) if recent_losses else 0.0
+                if pending_state_vec is not None and pending_action_idx is not None:
+                    next_vec = self._encode_bot_state(train_bot, state)
+                    raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
+                    reward_bb = self.normalize_reward(raw_payout, big_blind)
+                    episode_reward_bb += reward_bb
+                    self.memory.append((pending_state_vec, pending_action_idx, reward_bb, next_vec, 1.0))
+                    loss_val = self.train_step()
+                    if loss_val is not None:
+                        episode_losses.append(loss_val)
 
-            self.history["episode"].append(float(episode))
-            self.history["reward_bb"].append(episode_reward_bb)
-            self.history["rolling_reward_bb"].append(rolling_reward_bb)
-            self.history["win_rate"].append(rolling_win_rate)
-            self.history["loss"].append(rolling_loss)
-            self.history["epsilon"].append(self.epsilon)
+                mean_ep_loss = float(np.mean(episode_losses)) if episode_losses else 0.0
+                recent_rewards_bb.append(episode_reward_bb)
+                recent_wins.append(1.0 if episode_reward_bb > 0 else 0.0)
+                if episode_losses:
+                    recent_losses.append(mean_ep_loss)
 
-            self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
+                rolling_reward_bb = float(np.mean(recent_rewards_bb))
+                rolling_win_rate = float(np.mean(recent_wins))
+                rolling_loss = float(np.mean(recent_losses)) if recent_losses else 0.0
 
-            if episode % target_update_interval == 0:
-                self.update_target_network()
+                self.history["episode"].append(float(episode))
+                self.history["reward_bb"].append(episode_reward_bb)
+                self.history["rolling_reward_bb"].append(rolling_reward_bb)
+                self.history["win_rate"].append(rolling_win_rate)
+                self.history["loss"].append(rolling_loss)
+                self.history["epsilon"].append(self.epsilon)
+
+                self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
+
+                if 0 in cz_env.dealer.stacks:
+                    cz_env.env.reset(reset_stacks=True)
+
+                if episode % target_update_interval == 0:
+                    self.update_target_network()
 
             if episode % snapshot_interval == 0:
                 self._snapshot_to_pool()
 
-            if episode % log_interval == 0 or episode == 1:
-                print(
-                    f"[Ep {episode:4d}/{num_episodes}] "
-                    f"opp_hand={hands_against_current_opp:3d}/{hands_per_opponent} | "
-                    f"roll_reward={rolling_reward_bb:+6.2f}BB | "
-                    f"win_rate={rolling_win_rate:4.2f} | "
-                    f"loss={rolling_loss:7.3f} | "
-                    f"eps={self.epsilon:.3f} | "
-                    f"buf={len(self.memory)}"
-                )
-
-            if 0 in cz_env.dealer.stacks:
-                cz_env.env.reset(reset_stacks=True)
+            # if episode % log_interval == 0 or episode == 1:
+            print(
+                f"[Ep {episode:4d}/{num_episodes}] "
+                f"opp_hand={hands_against_current_opp:3d}/{hands_per_opponent} | "
+                f"roll_reward={rolling_reward_bb:+6.2f}BB | "
+                f"win_rate={rolling_win_rate:4.2f} | "
+                f"loss={rolling_loss:7.3f} | "
+                f"eps={self.epsilon:.3f} | "
+                f"buf={len(self.memory)}"
+            )
 
         self.save_model(save_path)
         self.plot_progress(plot_path)
@@ -381,13 +350,22 @@ class PokerSelfPlayTrainer:
 if __name__ == "__main__":
     # Hyper Params
     hands_per_opponent = 500
-    state_dim = 71 # num input features
-    hidden_dims = [128, 128]*5
+    state_dim = INPUT_DIM # num input features
+    action_dim = ACTION_DIM
+    hidden_dims = HIDDEN_DIMS
+    pool_size = 20
 
-    trainer = PokerSelfPlayTrainer(state_dim=71, action_dim=3, hidden_dims=hidden_dims, max_grad_norm=10.0, reward_clip_bb=100.0)
+    trainer = PokerSelfPlayTrainer(
+        state_dim=state_dim, 
+        action_dim=action_dim, 
+        hidden_dims=hidden_dims, 
+        max_grad_norm=10.0, 
+        reward_clip_bb=100.0,
+        pool_size=pool_size
+    )
     trainer.run_training_loop(
-        num_episodes=500000,
+        num_episodes=500,
         hands_per_opponent=hands_per_opponent,
-        snapshot_interval=500,
+        snapshot_interval=3,
         log_interval=150,
     )

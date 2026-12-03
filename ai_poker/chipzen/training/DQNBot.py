@@ -23,6 +23,11 @@ ACT_CHECK = 1
 ACT_CALL = 2
 ACT_BET_RAISE = 3
 
+# NN size
+INPUT_DIM = 71
+ACTION_DIM = 12
+HIDDEN_DIMS = [128, 128]*5
+
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -38,7 +43,7 @@ class ConfigurablePokerNet(nn.Module):
         input_dim: int,
         output_dim: int,
         hidden_dims: Optional[List[int]] = None,
-        dropout_rate: float = 0.1,
+        use_layer_norm: bool = True,
     ):
         super().__init__()
         if hidden_dims is None:
@@ -49,10 +54,9 @@ class ConfigurablePokerNet(nn.Module):
 
         for h_dim in hidden_dims:
             layers.append(nn.Linear(prev_dim, h_dim))
+            if use_layer_norm:
+                layers.append(nn.LayerNorm(h_dim))
             layers.append(nn.ReLU())
-            layers.append(nn.BatchNorm1d(h_dim))
-            if dropout_rate > 0.0:
-                layers.append(nn.Dropout(dropout_rate))
             prev_dim = h_dim
 
         layers.append(nn.Linear(prev_dim, output_dim))
@@ -397,9 +401,26 @@ def action_index_to_chipzen(action_idx: int, state: GameState, action_dim: int =
         return passive_action()
 
     if can_raise:
-        if action_idx == 2 or action_dim <= 3:
-            return _make_raise_action(min_raise, min_raise, max_raise)
-        target = min_raise + max(0, pot // 2)
+        if action_idx == 2:
+            target = 0.1*pot
+        if action_idx == 3:
+            target = 0.333*pot
+        if action_idx == 4:
+            target = 0.5*pot
+        if action_idx == 5:
+            target = 0.667*pot
+        if action_idx == 6:
+            target = pot
+        if action_idx == 7:
+            target = 1.333*pot
+        if action_idx == 8:
+            target = 1.5*pot
+        if action_idx == 9:
+            target = 2.0*pot
+        if action_idx == 10:
+            target = 3.0*pot
+        if action_idx == 11:
+            target = 5.0*pot
         return _make_raise_action(target, min_raise, max_raise)
 
     return passive_action()
@@ -631,7 +652,7 @@ class ChipzenDQNBot(Bot):
                         amount_norm=to_call / self._table_total_chips,
                     )
                 )
-                self.opp_stats.record_opponent_action(phase_id, "raise")   # TODO: need action_type?
+                self.opp_stats.record_opponent_action(phase_id, "raise")
         else:
             # Infer what the opponent did since our previous turn
             opp_contrib = 0
