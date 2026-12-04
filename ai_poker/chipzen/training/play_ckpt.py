@@ -7,17 +7,7 @@ from chipzen import Action, Bot, GameState
 
 # Adjust these imports to match your project layout
 from ChipzenEnv import ChipzenPokerEnv, _format_card, make_heads_up_holdem_env
-from self_play import ChipzenDQNBot, load_poker_net
-
-
-def _make_raise_action(amount: int, min_raise: int, max_raise: int) -> Action:
-    """Build a Chipzen raise/bet Action clamped to [min_raise, max_raise]."""
-    clamped = max(min_raise, min(max_raise, int(amount)))
-    if hasattr(Action, "raise_to"):
-        return Action.raise_to(clamped)
-    if hasattr(Action, "raise_"):
-        return Action.raise_(clamped)
-    return Action(kind="raise", amount=clamped)  # type: ignore[call-arg]
+from DQNBot import ChipzenDQNBot, load_poker_net, _make_raise_action
 
 
 def _format_action_label(action: Action, state: GameState) -> str:
@@ -354,7 +344,7 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
 
-    checkpoint = "/home/john/projects/poker_ai/checkpoints/poker_dqn_final.pt"
+    checkpoint = "/home/john/projects/poker_ai/ai-poker/checkpoints/poker_dqn_final.pt"
     hands = 100
     stack = 10000
     sb = 50

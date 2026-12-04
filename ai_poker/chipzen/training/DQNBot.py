@@ -72,7 +72,7 @@ def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[Con
     model = ConfigurablePokerNet(
         input_dim=checkpoint["state_dim"],
         output_dim=checkpoint["action_dim"],
-        hidden_dims=checkpoint.get("hidden_dims", [128, 128]),
+        hidden_dims=checkpoint.get("hidden_dims", HIDDEN_DIMS),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()

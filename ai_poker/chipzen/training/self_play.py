@@ -349,6 +349,7 @@ class PokerSelfPlayTrainer:
 
 if __name__ == "__main__":
     # Hyper Params
+    num_episodes=500
     hands_per_opponent = 500
     state_dim = INPUT_DIM # num input features
     action_dim = ACTION_DIM
@@ -364,8 +365,8 @@ if __name__ == "__main__":
         pool_size=pool_size
     )
     trainer.run_training_loop(
-        num_episodes=500,
+        num_episodes=num_episodes,
         hands_per_opponent=hands_per_opponent,
-        snapshot_interval=3,
-        log_interval=150,
+        snapshot_interval=5,
+        log_interval=100,
     )
