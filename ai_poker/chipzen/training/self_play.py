@@ -27,6 +27,7 @@ class PokerSelfPlayTrainer:
         reward_clip_bb: Optional[float] = 100.0,
         tau: float = 0.005,
         lr: float = 3e-4,
+        device = "cpu"
     ):
         self.state_dim = state_dim
         self.action_dim = action_dim
@@ -39,6 +40,10 @@ class PokerSelfPlayTrainer:
         self.target_agent = ConfigurablePokerNet(state_dim, action_dim, self.hidden_dims)
         self.update_target_network()
 
+        self.device = device
+        self.current_agent.to(self.device)
+        self.target_agent.to(self.device)
+
         self.optimizer = optim.Adam(self.current_agent.parameters(), lr=lr)
         self.criterion = nn.SmoothL1Loss()
 
@@ -46,8 +51,9 @@ class PokerSelfPlayTrainer:
         self._snapshot_to_pool()
 
         self.memory: deque[Tuple[np.ndarray, int, float, np.ndarray, float]] = deque(maxlen=20000)
-        self.batch_size = 64
-        self.gamma = 0.99
+        self.batch_size = 512
+        # self.gamma = 0.99
+        self.gamma = 0.0
         self.epsilon = 1.0
         self.epsilon_decay = 0.9999
         self.epsilon_min = 0.05
@@ -78,6 +84,7 @@ class PokerSelfPlayTrainer:
 
     def _snapshot_to_pool(self) -> None:
         snapshot = ConfigurablePokerNet(self.state_dim, self.action_dim, self.hidden_dims)
+        snapshot.to(self.device)
         snapshot.load_state_dict(self.current_agent.state_dict())
         snapshot.eval()
         self.opponent_pool.append(snapshot)
@@ -104,11 +111,11 @@ class PokerSelfPlayTrainer:
         batch = random.sample(self.memory, self.batch_size)
         states, actions, rewards, next_states, dones = zip(*batch)
 
-        states_t = torch.from_numpy(np.asarray(states, dtype=np.float32))
-        actions_t = torch.tensor(actions, dtype=torch.long)
-        rewards_t = torch.tensor(rewards, dtype=torch.float32)
-        next_states_t = torch.from_numpy(np.asarray(next_states, dtype=np.float32))
-        dones_t = torch.tensor(dones, dtype=torch.float32)
+        states_t = torch.from_numpy(np.asarray(states, dtype=np.float32)).to(self.device)
+        actions_t = torch.tensor(actions, dtype=torch.long).to(self.device)
+        rewards_t = torch.tensor(rewards, dtype=torch.float32).to(self.device)
+        next_states_t = torch.from_numpy(np.asarray(next_states, dtype=np.float32)).to(self.device)
+        dones_t = torch.tensor(dones, dtype=torch.float32).to(self.device)
 
         self.current_agent.train()
         q_values = self.current_agent(states_t)
@@ -166,8 +173,8 @@ class PokerSelfPlayTrainer:
 
         fig, axes = plt.subplots(2, 1, figsize=(9, 6), sharex=True)
 
-        axes[0].plot(episodes, self.history["rolling_reward_bb"], label="Rolling Mean Reward (BB, 50 ep)", linewidth=2)
-        axes[0].plot(episodes, self.history["win_rate"], label="Rolling Win Rate (50 ep)", linestyle="--")
+        axes[0].plot(episodes, self.history["rolling_reward_bb"], label="Rolling Mean Reward (BB, per match)", linewidth=2)
+        axes[0].plot(episodes, self.history["win_rate"], label=f"Rolling Win Rate (per match)", linestyle="--")
         axes[0].axhline(0.0, color="gray", linewidth=0.8, alpha=0.6)
         axes[0].set_ylabel("BB / Win Rate")
         axes[0].set_title("Poker Self-Play DQN Progress (Stabilized)")
@@ -190,6 +197,8 @@ class PokerSelfPlayTrainer:
         self,
         num_episodes: int = 500,            # episode is a match against one opponent
         hands_per_opponent: int = 200,      # num hands played per match
+        updates_per_hand: int = 2,
+        update_every_hands: int = 1,
         snapshot_interval: int = 5,         # save target network to opponent pool every X episodes
         target_update_interval: int = 100,  # target network update per X hands
         log_interval: int = 25,
@@ -205,9 +214,9 @@ class PokerSelfPlayTrainer:
             big_blind=big_blind,
         )
 
-        recent_rewards_bb: deque[float] = deque(maxlen=50)
-        recent_wins: deque[float] = deque(maxlen=50)
-        recent_losses: deque[float] = deque(maxlen=50)
+        recent_rewards_bb: deque[float] = deque(maxlen=hands_per_opponent)
+        recent_wins: deque[float] = deque(maxlen=hands_per_opponent)
+        recent_losses: deque[float] = deque(maxlen=hands_per_opponent)
 
         hands_against_current_opp = 0
         opponent_model: Optional[nn.Module] = None
@@ -220,6 +229,7 @@ class PokerSelfPlayTrainer:
             action_dim=self.action_dim,
             use_epsilon=True,
             epsilon=self.epsilon,
+            device=self.device
         )
 
         for episode in range(1, num_episodes + 1):
@@ -231,10 +241,11 @@ class PokerSelfPlayTrainer:
                 action_dim=self.action_dim,
                 use_epsilon=False,
                 epsilon=0.0,
+                device=self.device
             )
             hands_against_current_opp = 0
 
-            for _ in range(hands_per_opponent):
+            for hand_num in range(hands_per_opponent):
 
                 hands_against_current_opp += 1
                 train_bot.epsilon = self.epsilon
@@ -245,6 +256,7 @@ class PokerSelfPlayTrainer:
                 done = [False] * len(obs.get("stacks", [True, True]))
                 payouts = [0] * len(done)
 
+                hand_transitions: List[Tuple[np.ndarray, int, np.ndarray, float]] = []
                 pending_state_vec: Optional[np.ndarray] = None
                 pending_action_idx: Optional[int] = None
                 episode_reward_bb = 0.0
@@ -255,14 +267,18 @@ class PokerSelfPlayTrainer:
                     if acting_seat < 0 or state is None:
                         break
 
+                    # Resolve the previous decision's next_state now that control is back with train_bot
                     if pending_state_vec is not None and pending_action_idx is not None:
                         next_vec = self._encode_bot_state(train_bot, state)
-                        self.memory.append(
-                            (pending_state_vec, pending_action_idx, 0.0, next_vec, 0.0)
+                        hand_transitions.append(
+                            (pending_state_vec, pending_action_idx, next_vec, 0.0)
                         )
-                        loss_val = self.train_step()
-                        if loss_val is not None:
-                            episode_losses.append(loss_val)
+                        # self.memory.append(
+                        #     (pending_state_vec, pending_action_idx, 0.0, next_vec, 0.0)
+                        # )
+                        # loss_val = self.train_step()
+                        # if loss_val is not None:
+                        #     episode_losses.append(loss_val)
                         pending_state_vec = None
                         pending_action_idx = None
 
@@ -280,28 +296,46 @@ class PokerSelfPlayTrainer:
                     if acting_seat == agent_seat and state_vec is not None and action_idx is not None:
                         if is_hand_done:
                             next_vec = self._encode_bot_state(train_bot, next_state)
-                            raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
-                            reward_bb = self.normalize_reward(raw_payout, big_blind)
-                            episode_reward_bb += reward_bb
-                            self.memory.append((state_vec, action_idx, reward_bb, next_vec, 1.0))
-                            loss_val = self.train_step()
-                            if loss_val is not None:
-                                episode_losses.append(loss_val)
+                            hand_transitions.append((state_vec, action_idx, next_vec, 1.0))
+                            # raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
+                            # reward_bb = self.normalize_reward(raw_payout, big_blind)
+                            # episode_reward_bb += reward_bb
+                            # self.memory.append((state_vec, action_idx, reward_bb, next_vec, 1.0))
+                            # loss_val = self.train_step()
+                            # if loss_val is not None:
+                            #     episode_losses.append(loss_val)
                         else:
                             pending_state_vec = state_vec
                             pending_action_idx = action_idx
 
                     state = next_state
 
+                # If the hand ended after an opponent action while train_bot had a pending decision,
+                # close that final transition using the terminal state.
                 if pending_state_vec is not None and pending_action_idx is not None:
                     next_vec = self._encode_bot_state(train_bot, state)
-                    raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
-                    reward_bb = self.normalize_reward(raw_payout, big_blind)
-                    episode_reward_bb += reward_bb
-                    self.memory.append((pending_state_vec, pending_action_idx, reward_bb, next_vec, 1.0))
-                    loss_val = self.train_step()
-                    if loss_val is not None:
-                        episode_losses.append(loss_val)
+                    hand_transitions.append((pending_state_vec, pending_action_idx, next_vec, 1.0))
+                    # raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
+                    # reward_bb = self.normalize_reward(raw_payout, big_blind)
+                    # episode_reward_bb += reward_bb
+                    # self.memory.append((pending_state_vec, pending_action_idx, reward_bb, next_vec, 1.0))
+                    # loss_val = self.train_step()
+                    # if loss_val is not None:
+                    #     episode_losses.append(loss_val)
+
+                raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
+                hand_reward_bb = self.normalize_reward(raw_payout, big_blind)
+                episode_reward_bb = hand_reward_bb
+
+                for s_vec, a_idx, n_vec, done_flag in hand_transitions:
+                    self.memory.append((s_vec, a_idx, hand_reward_bb, n_vec, done_flag))
+
+                # train model
+                if hand_num % update_every_hands == 0:
+                    for _ in range(updates_per_hand):
+                        loss_val = self.train_step()
+                        if loss_val is not None:
+                            episode_losses.append(loss_val)
 
                 mean_ep_loss = float(np.mean(episode_losses)) if episode_losses else 0.0
                 recent_rewards_bb.append(episode_reward_bb)
@@ -349,12 +383,15 @@ class PokerSelfPlayTrainer:
 
 if __name__ == "__main__":
     # Hyper Params
-    num_episodes=500
+    num_episodes=100
     hands_per_opponent = 500
     state_dim = INPUT_DIM # num input features
     action_dim = ACTION_DIM
     hidden_dims = HIDDEN_DIMS
     pool_size = 10
+
+    # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = "cpu"
 
     trainer = PokerSelfPlayTrainer(
         state_dim=state_dim, 
@@ -362,7 +399,8 @@ if __name__ == "__main__":
         hidden_dims=hidden_dims, 
         max_grad_norm=10.0, 
         reward_clip_bb=100.0,
-        pool_size=pool_size
+        pool_size=pool_size,
+        device=device
     )
     trainer.run_training_loop(
         num_episodes=num_episodes,

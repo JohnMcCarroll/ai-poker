@@ -62,9 +62,206 @@ ACT_CALL = 2
 ACT_BET_RAISE = 3
 
 # NN size
-INPUT_DIM = 71
+INPUT_DIM = 81
 ACTION_DIM = 30
 HIDDEN_DIMS = [128, 128]*5
+
+from collections import Counter
+
+
+_RANK_STR_TO_INT = {
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5,
+    "6": 6,
+    "7": 7,
+    "8": 8,
+    "9": 9,
+    "T": 10,
+    "10": 10,
+    "J": 11,
+    "Q": 12,
+    "K": 13,
+    "A": 14,
+}
+
+
+def _card_rank_suit_ints(card: Any) -> Tuple[int, str]:
+    """Return (rank_int_2_to_14, suit_char_lower) or (0, '') if invalid/empty."""
+    if card is None:
+        return 0, ""
+
+    rank_attr = getattr(card, "rank", None)
+    suit_attr = getattr(card, "suit", None)
+    if rank_attr is not None and suit_attr is not None:
+        r_int = _RANK_STR_TO_INT.get(str(rank_attr).upper(), 0)
+        s_str = str(suit_attr).strip().lower()[:1]
+        return r_int, s_str
+
+    text = str(card).strip()
+    if len(text) >= 2:
+        r_part = text[:-1].upper()
+        s_part = text[-1].lower()
+        r_int = _RANK_STR_TO_INT.get(r_part, _RANK_STR_TO_INT.get(text[0].upper(), 0))
+        return r_int, s_part
+
+    return 0, ""
+
+
+def _has_five_card_straight(ranks: List[int]) -> bool:
+    """Return True if `ranks` contains 5 consecutive ranks (Ace=14 also counts as 1)."""
+    unique_ranks = set(r for r in ranks if r > 0)
+    if 14 in unique_ranks:
+        unique_ranks.add(1)
+    if len(unique_ranks) < 5:
+        return False
+
+    ordered = sorted(unique_ranks)
+    streak = 1
+    for i in range(1, len(ordered)):
+        if ordered[i] == ordered[i - 1] + 1:
+            streak += 1
+            if streak >= 5:
+                return True
+        else:
+            streak = 1
+    return False
+
+
+def _has_straight_draw_type(ranks: List[int], draw_kind: str) -> bool:
+    """Detect open-ended straight draw ('oesd') or gutshot straight draw ('gutshot').
+
+    A straight draw looks for a 5-rank window containing at least 4 distinct ranks
+    that does not already complete a 5-card straight.
+    """
+    if _has_five_card_straight(ranks):
+        return False
+
+    unique_ranks = set(r for r in ranks if r > 0)
+    if 14 in unique_ranks:
+        unique_ranks.add(1)
+    if len(unique_ranks) < 4:
+        return False
+
+    # Check every 5-rank window [start, start+1, start+2, start+3, start+4]
+    # Note: for Ace-high (10-J-Q-K-A), window is 10..14; for wheel (A-2-3-4-5), window is 1..5
+    for start in range(1, 11):
+        window = {start, start + 1, start + 2, start + 3, start + 4}
+        present = sorted(r for r in unique_ranks if r in window)
+        if len(present) < 4:
+            continue
+
+        # Take up to 4 cards in this window
+        four = present[:4]
+        span = four[-1] - four[0]
+        is_consecutive_four = (len(four) == 4 and span == 3)
+
+        if draw_kind == "oesd":
+            # Open-ended requires 4 consecutive ranks where both ends (four[0]-1 and four[-1]+1)
+            # are valid straight endpoints (not anchored at rank 1 wheel bottom or rank 14 Broadway top)
+            if is_consecutive_four and four[0] > 1 and four[-1] < 14:
+                return True
+        elif draw_kind == "gutshot":
+            # 4 cards inside a 5-rank span that are not 4 consecutive ranks (one internal gap)
+            # or edge 4-card draws (like A-2-3-4 or J-Q-K-A which only have 1 out)
+            if len(four) == 4 and span == 4 and not is_consecutive_four:
+                return True
+
+    return False
+
+
+def compute_hand_strength_features(hole: List[Any], board: List[Any]) -> List[float]:
+    """Compute 12 binary hand-strength and draw features from hole and board cards.
+
+    Order:
+      0: has_pair
+      1: has_top_pair
+      2: has_two_pair
+      3: has_set
+      4: has_straight
+      5: has_flush
+      6: has_full_house
+      7: has_quads
+      8: has_straight_flush
+      9: has_flush_draw
+      10: has_open_straight_draw
+      11: has_gut_straight_draw
+    """
+    hole_parsed = [_card_rank_suit_ints(c) for c in (hole or [])]
+    board_parsed = [_card_rank_suit_ints(c) for c in (board or [])]
+
+    hole_valid = [(r, s) for r, s in hole_parsed if r > 0]
+    board_valid = [(r, s) for r, s in board_parsed if r > 0]
+    all_valid = hole_valid + board_valid
+
+    if not all_valid:
+        return [0.0] * 12
+
+    all_ranks = [r for r, _ in all_valid]
+    board_ranks = [r for r, _ in board_valid]
+    hole_ranks = {r for r, _ in hole_valid}
+    rank_counts = Counter(all_ranks)
+
+    pair_ranks = [r for r, cnt in rank_counts.items() if cnt >= 2]
+    trips_ranks = [r for r, cnt in rank_counts.items() if cnt >= 3]
+    quads_ranks = [r for r, cnt in rank_counts.items() if cnt >= 4]
+
+    has_pair = 1.0 if len(pair_ranks) >= 1 else 0.0
+    has_two_pair = 1.0 if len(pair_ranks) >= 2 else 0.0
+    has_set = 1.0 if len(trips_ranks) >= 1 else 0.0
+    has_quads = 1.0 if len(quads_ranks) >= 1 else 0.0
+
+    # Top pair: highest board rank paired with a hole card (and at least 2 of that rank total)
+    top_board_rank = max(board_ranks) if board_ranks else 0
+    has_top_pair = (
+        1.0
+        if (top_board_rank > 0 and top_board_rank in hole_ranks and rank_counts[top_board_rank] >= 2)
+        else 0.0
+    )
+
+    has_straight = 1.0 if _has_five_card_straight(all_ranks) else 0.0
+
+    # Suit grouping for flush & flush draw
+    by_suit: Dict[str, List[int]] = {}
+    for r, s in all_valid:
+        if s:
+            by_suit.setdefault(s, []).append(r)
+
+    max_suit_len = max((len(rs) for rs in by_suit.values()), default=0)
+    has_flush = 1.0 if max_suit_len >= 5 else 0.0
+
+    has_straight_flush = 0.0
+    for rs in by_suit.values():
+        if len(rs) >= 5 and _has_five_card_straight(rs):
+            has_straight_flush = 1.0
+            break
+
+    # Full house: at least one 3-of-a-kind rank and another rank with >= 2 cards
+    has_full_house = 0.0
+    for tr in trips_ranks:
+        if any(r != tr and cnt >= 2 for r, cnt in rank_counts.items()):
+            has_full_house = 1.0
+            break
+
+    has_flush_draw = 1.0 if (has_flush == 0.0 and max_suit_len == 4) else 0.0
+    has_open_straight_draw = 1.0 if _has_straight_draw_type(all_ranks, "oesd") else 0.0
+    has_gut_straight_draw = 1.0 if _has_straight_draw_type(all_ranks, "gutshot") else 0.0
+
+    return [
+        has_pair,
+        has_top_pair,
+        has_two_pair,
+        has_set,
+        has_straight,
+        has_flush,
+        has_full_house,
+        has_quads,
+        has_straight_flush,
+        has_flush_draw,
+        has_open_straight_draw,
+        has_gut_straight_draw,
+    ]
 
 
 class ConfigurablePokerNet(nn.Module):
@@ -92,14 +289,14 @@ class ConfigurablePokerNet(nn.Module):
             prev_dim = h_dim
 
         layers.append(nn.Linear(prev_dim, output_dim))
-        layers.append(nn.Softmax(output_dim))
+        # layers.append(nn.Softmax(output_dim))
         self.network = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.network(x)
 
 
-def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[ConfigurablePokerNet, Dict[str, Any]]:
+def load_poker_net(checkpoint_path: str, map_location: str = "cpu", device = "cpu") -> Tuple[ConfigurablePokerNet, Dict[str, Any]]:
     """Load a saved ConfigurablePokerNet checkpoint and metadata."""
     checkpoint = torch.load(checkpoint_path, map_location=map_location)
     model = ConfigurablePokerNet(
@@ -108,6 +305,8 @@ def load_poker_net(checkpoint_path: str, map_location: str = "cpu") -> Tuple[Con
         hidden_dims=checkpoint.get("hidden_dims", HIDDEN_DIMS),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
+    # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
     model.eval()
     return model, checkpoint
 
@@ -528,12 +727,14 @@ def game_state_to_features(
         board_ranks.append(b_r)
         board_suits.append(b_s)
 
+    hand_strength_features = compute_hand_strength_features(hole, board)
+
     raw_features: List[float] = [
         to_call / denom,
         pot / denom,
         phase_val,
-        min_raise / denom,
-        max_raise / denom,
+        # min_raise / denom,
+        # max_raise / denom,
         stack / denom,
         h1_r,
         h2_r,
@@ -541,7 +742,23 @@ def game_state_to_features(
         h2_s,
         *board_ranks,
         *board_suits,
+        *hand_strength_features,
     ]
+
+    # raw_features: List[float] = [
+    #     to_call / denom,
+    #     pot / denom,
+    #     phase_val,
+    #     min_raise / denom,
+    #     max_raise / denom,
+    #     stack / denom,
+    #     h1_r,
+    #     h2_r,
+    #     h1_s,
+    #     h2_s,
+    #     *board_ranks,
+    #     *board_suits,
+    # ]
 
     if hand_history is not None:
         hist_features = encode_action_history(hand_history, recent_k=recent_k)
@@ -567,6 +784,7 @@ class ChipzenDQNBot(Bot):
         use_epsilon: bool = False,
         epsilon: float = 0.0,
         recent_k: int = 8,
+        device = "cpu"
     ):
         self.model = model
         self.state_dim = state_dim
@@ -587,6 +805,10 @@ class ChipzenDQNBot(Bot):
         self._table_total_chips: float = 1.0
 
         self.opp_stats = OpponentStatsTracker()
+
+        # self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device
+        self.model.to(self.device)
 
     def reset_hand_history(self) -> None:
         """Explicitly clear tracked history at the start of a new hand."""
@@ -742,7 +964,7 @@ class ChipzenDQNBot(Bot):
             was_training = self.model.training
             self.model.eval()
             with torch.no_grad():
-                state_tensor = torch.from_numpy(state_vec).unsqueeze(0)
+                state_tensor = torch.from_numpy(state_vec).unsqueeze(0).to(self.device)
                 q_values = self.model(state_tensor)
                 action_idx = int(torch.argmax(q_values, dim=1).item())
             if was_training:
