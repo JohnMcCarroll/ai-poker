@@ -1,14 +1,52 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
-
 import numpy as np
 import torch
 import torch.nn as nn
 from chipzen import Action, Bot, GameState
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
 
+
+_PHASE_TO_ID = {
+    "preflop": 0,
+    "flop": 1,
+    "turn": 2,
+    "river": 3,
+}
+
+_PHASE_TO_NUM = {
+    "preflop": 0.0,
+    "flop": 0.33,
+    "turn": 0.67,
+    "river": 1.0,
+}
+
+_RANK_TO_NUM = {
+    "2": 2 / 14.0,
+    "3": 3 / 14.0,
+    "4": 4 / 14.0,
+    "5": 5 / 14.0,
+    "6": 6 / 14.0,
+    "7": 7 / 14.0,
+    "8": 8 / 14.0,
+    "9": 9 / 14.0,
+    "T": 10 / 14.0,
+    "10": 10 / 14.0,
+    "J": 11 / 14.0,
+    "Q": 12 / 14.0,
+    "K": 13 / 14.0,
+    "A": 14 / 14.0,
+}
+
+_SUIT_TO_NUM = {
+    "c": 0.25,
+    "d": 0.50,
+    "h": 0.75,
+    "s": 1.00,
+}
 
 _PHASE_TO_ID = {
     "preflop": 0,
@@ -25,14 +63,8 @@ ACT_BET_RAISE = 3
 
 # NN size
 INPUT_DIM = 71
-ACTION_DIM = 12
+ACTION_DIM = 30
 HIDDEN_DIMS = [128, 128]*5
-
-
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
-
-import numpy as np
 
 
 class ConfigurablePokerNet(nn.Module):
@@ -60,6 +92,7 @@ class ConfigurablePokerNet(nn.Module):
             prev_dim = h_dim
 
         layers.append(nn.Linear(prev_dim, output_dim))
+        layers.append(nn.Softmax(output_dim))
         self.network = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -392,83 +425,41 @@ def action_index_to_chipzen(action_idx: int, state: GameState, action_dim: int =
             return Action.check()
         return Action.fold()
 
-    if action_idx <= 0:
+    # check / fold
+    if action_idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]:
         if to_call > 0 and "fold" in valid:
             return Action.fold()
         return passive_action()
 
-    if action_idx == 1:
+    # check / call
+    if action_idx in [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]:
         return passive_action()
 
+    # raise
     if can_raise:
-        if action_idx == 2:
+        if action_idx == 20:
             target = 0.1*pot
-        if action_idx == 3:
+        if action_idx == 21:
             target = 0.333*pot
-        if action_idx == 4:
+        if action_idx == 22:
             target = 0.5*pot
-        if action_idx == 5:
+        if action_idx == 23:
             target = 0.667*pot
-        if action_idx == 6:
+        if action_idx == 24:
             target = pot
-        if action_idx == 7:
+        if action_idx == 25:
             target = 1.333*pot
-        if action_idx == 8:
+        if action_idx == 26:
             target = 1.5*pot
-        if action_idx == 9:
+        if action_idx == 27:
             target = 2.0*pot
-        if action_idx == 10:
+        if action_idx == 28:
             target = 3.0*pot
-        if action_idx == 11:
+        if action_idx == 29:
             target = 5.0*pot
         return _make_raise_action(target, min_raise, max_raise)
 
     return passive_action()
-
-from typing import Any, List, Optional
-
-import numpy as np
-from chipzen import GameState
-
-
-_PHASE_TO_ID = {
-    "preflop": 0,
-    "flop": 1,
-    "turn": 2,
-    "river": 3,
-}
-
-_PHASE_TO_NUM = {
-    "preflop": 0.0,
-    "flop": 0.33,
-    "turn": 0.67,
-    "river": 1.0,
-}
-
-_RANK_TO_NUM = {
-    "2": 2 / 14.0,
-    "3": 3 / 14.0,
-    "4": 4 / 14.0,
-    "5": 5 / 14.0,
-    "6": 6 / 14.0,
-    "7": 7 / 14.0,
-    "8": 8 / 14.0,
-    "9": 9 / 14.0,
-    "T": 10 / 14.0,
-    "10": 10 / 14.0,
-    "J": 11 / 14.0,
-    "Q": 12 / 14.0,
-    "K": 13 / 14.0,
-    "A": 14 / 14.0,
-}
-
-_SUIT_TO_NUM = {
-    "c": 0.25,
-    "d": 0.50,
-    "h": 0.75,
-    "s": 1.00,
-}
-
 
 def _card_rank_suit_vals(card: Any) -> tuple[float, float]:
     """Extract normalized (rank, suit) floats from a Card object or string like 'Ah' / 'Td'."""

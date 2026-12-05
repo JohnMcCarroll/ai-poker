@@ -354,7 +354,7 @@ if __name__ == "__main__":
     state_dim = INPUT_DIM # num input features
     action_dim = ACTION_DIM
     hidden_dims = HIDDEN_DIMS
-    pool_size = 20
+    pool_size = 10
 
     trainer = PokerSelfPlayTrainer(
         state_dim=state_dim, 
@@ -367,6 +367,6 @@ if __name__ == "__main__":
     trainer.run_training_loop(
         num_episodes=num_episodes,
         hands_per_opponent=hands_per_opponent,
-        snapshot_interval=5,
+        snapshot_interval=10,
         log_interval=100,
     )
