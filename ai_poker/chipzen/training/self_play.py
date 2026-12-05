@@ -382,16 +382,28 @@ class PokerSelfPlayTrainer:
 
 
 if __name__ == "__main__":
+    seed = 42
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    import time
+    start_time = time.perf_counter()
+
     # Hyper Params
-    num_episodes=100
+    num_episodes=1000
+    # num_episodes=5
     hands_per_opponent = 500
     state_dim = INPUT_DIM # num input features
     action_dim = ACTION_DIM
     hidden_dims = HIDDEN_DIMS
-    pool_size = 10
+    pool_size = 20
 
-    # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    device = "cpu"
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # device = "cpu"
+    # print(device)
 
     trainer = PokerSelfPlayTrainer(
         state_dim=state_dim, 
@@ -408,3 +420,8 @@ if __name__ == "__main__":
         snapshot_interval=10,
         log_interval=100,
     )
+
+    end_time = time.perf_counter()
+    elapsed = end_time - start_time
+
+    print(f"Elapsed time: {elapsed:.4f} seconds")

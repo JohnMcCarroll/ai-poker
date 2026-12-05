@@ -64,7 +64,7 @@ ACT_BET_RAISE = 3
 # NN size
 INPUT_DIM = 81
 ACTION_DIM = 30
-HIDDEN_DIMS = [128, 128]*5
+HIDDEN_DIMS = [128]*50
 
 from collections import Counter
 
