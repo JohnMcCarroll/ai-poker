@@ -7,12 +7,20 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from chipzen import Action, Bot, GameState
+from chipzen import Action, Bot, GameState, ChipzenBot
 
-# Adjust these imports to match your project layout
 from ChipzenEnv import ChipzenPokerEnv, make_heads_up_holdem_env
 from DQNBot import ChipzenDQNBot, game_state_to_features, ConfigurablePokerNet, load_poker_net, INPUT_DIM, ACTION_DIM, HIDDEN_DIMS
+from RuleBots import RandomBot, CallingBot, ManiacBot, ABCBot
 
+
+def make_baseline_opponents(seed: int = 123) -> List[ChipzenBot]:
+    return [
+        RandomBot(seed=seed + 1),
+        CallingBot(),
+        ManiacBot(seed=seed + 2),
+        ABCBot(),
+    ]
 
 class PokerSelfPlayTrainer:
     """Manages self-play training over ChipzenPokerEnv with stabilized DQN updates."""
@@ -48,6 +56,7 @@ class PokerSelfPlayTrainer:
         self.criterion = nn.SmoothL1Loss()
 
         self.opponent_pool: deque[ConfigurablePokerNet] = deque(maxlen=pool_size)
+        self.baseline_opponent_pool = make_baseline_opponents(42)
         self._snapshot_to_pool()
 
         self.memory: deque[Tuple[np.ndarray, int, float, np.ndarray, float]] = deque(maxlen=20000)
@@ -88,7 +97,7 @@ class PokerSelfPlayTrainer:
         snapshot.load_state_dict(self.current_agent.state_dict())
         snapshot.eval()
         self.opponent_pool.append(snapshot)
-        print(f"[Pool Update] Added model snapshot. Total pool size: {len(self.opponent_pool)}")
+        print(f"[Pool Update] Added model snapshot. Total pool size: {4 + len(self.opponent_pool)}")
 
     def _encode_bot_state(self, bot: ChipzenDQNBot, state: Optional[GameState]) -> np.ndarray:
         return game_state_to_features(
@@ -100,9 +109,11 @@ class PokerSelfPlayTrainer:
         )
 
     def _sample_opponent(self) -> nn.Module:
-        if random.random() < 0.0 or len(self.opponent_pool) == 0:
-            return self.current_agent
-        return random.choice(self.opponent_pool)
+        # add baseline rule bots to past self opponent list
+        opponents = self.baseline_opponent_pool + list(self.opponent_pool)
+        # if random.random() < 0.0 or len(self.opponent_pool) == 0:
+        #     return self.current_agent
+        return random.choice(opponents)
 
     def train_step(self) -> Optional[float]:
         if len(self.memory) < self.batch_size:
@@ -220,7 +231,7 @@ class PokerSelfPlayTrainer:
 
         hands_against_current_opp = 0
         opponent_model: Optional[nn.Module] = None
-        opp_bot: Optional[ChipzenDQNBot] = None
+        opp_bot: Optional[ChipzenBot] = None
 
         # Persistent tracker across hands against the same opponent
         train_bot = ChipzenDQNBot(
@@ -235,14 +246,17 @@ class PokerSelfPlayTrainer:
         for episode in range(1, num_episodes + 1):
             # if opponent_model is None or opp_bot is None:# or hands_against_current_opp >= hands_per_opponent:
             opponent_model = self._sample_opponent()
-            opp_bot = ChipzenDQNBot(
-                model=opponent_model,
-                state_dim=self.state_dim,
-                action_dim=self.action_dim,
-                use_epsilon=False,
-                epsilon=0.0,
-                device=self.device
-            )
+            if isinstance(opponent_model, ChipzenBot):
+                opp_bot = opponent_model
+            else:
+                opp_bot = ChipzenDQNBot(
+                    model=opponent_model,
+                    state_dim=self.state_dim,
+                    action_dim=self.action_dim,
+                    use_epsilon=False,
+                    epsilon=0.0,
+                    device=self.device
+                )
             hands_against_current_opp = 0
 
             for hand_num in range(hands_per_opponent):
@@ -368,6 +382,7 @@ class PokerSelfPlayTrainer:
             # if episode % log_interval == 0 or episode == 1:
             print(
                 f"[Ep {episode:4d}/{num_episodes}] "
+                # f"opp={}"
                 f"opp_hand={hands_against_current_opp:3d}/{hands_per_opponent} | "
                 f"roll_reward={rolling_reward_bb:+6.2f}BB | "
                 f"win_rate={rolling_win_rate:4.2f} | "
@@ -399,11 +414,10 @@ if __name__ == "__main__":
     state_dim = INPUT_DIM # num input features
     action_dim = ACTION_DIM
     hidden_dims = HIDDEN_DIMS
-    pool_size = 20
+    pool_size = 8
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # device = "cpu"
-    # print(device)
 
     trainer = PokerSelfPlayTrainer(
         state_dim=state_dim, 
