@@ -86,6 +86,46 @@ _RANK_STR_TO_INT = {
     "A": 14,
 }
 
+CARD_GRID_SHAPE = (6, 4, 14)
+CARD_GRID_DIM = 6 * 4 * 14  # 336
+
+_SUIT_TO_ROW = {"c": 0, "d": 1, "h": 2, "s": 3}
+
+
+def encode_card_grid(hole: List[Any], board: List[Any]) -> np.ndarray:
+    """Encode hole and board cards into a (6, 4, 14) binary float32 tensor.
+
+    Channels:
+      0: hole cards (up to 2)
+      1: flop cards (board[0:3])
+      2: turn card  (board[3:4])
+      3: river card (board[4:5])
+      4: all visible cards (hole + board)
+      5: board-only cards (flop + turn + river)
+    Rank axis (14): index 0 = Ace-low, indices 1..12 = 2..K, index 13 = Ace-high.
+    """
+    grid = np.zeros(CARD_GRID_SHAPE, dtype=np.float32)
+
+    def _place(channel: int, cards: List[Any]) -> None:
+        for card in cards:
+            r_int, s_char = _card_rank_suit_ints(card)
+            row = _SUIT_TO_ROW.get(s_char, -1)
+            if r_int < 2 or row < 0:
+                continue
+            col = r_int - 1  # '2' -> 1, ..., 'K' -> 12, 'A' -> 13
+            grid[channel, row, col] = 1.0
+            if r_int == 14:
+                grid[channel, row, 0] = 1.0  # Ace-low wrap for wheel straights
+
+    _place(0, hole[:2])
+    _place(1, board[:3])
+    _place(2, board[3:4])
+    _place(3, board[4:5])
+
+    grid[4] = np.maximum.reduce([grid[0], grid[1], grid[2], grid[3]])
+    grid[5] = np.maximum.reduce([grid[1], grid[2], grid[3]])
+    return grid
+
 
 def _card_rank_suit_ints(card: Any) -> Tuple[int, str]:
     """Return (rank_int_2_to_14, suit_char_lower) or (0, '') if invalid/empty."""
@@ -689,6 +729,7 @@ def game_state_to_features(
     hand_history: Optional[List[Any]] = None,
     recent_k: int = 8,
     opp_stats: Optional[OpponentStatsTracker] = None,
+    include_card_grid: bool = False
 ) -> np.ndarray:
     """Convert a Chipzen GameState (and optional tracked hand history) into a float32 vector."""
     if state is None:
@@ -745,27 +786,18 @@ def game_state_to_features(
         *hand_strength_features,
     ]
 
-    # raw_features: List[float] = [
-    #     to_call / denom,
-    #     pot / denom,
-    #     phase_val,
-    #     min_raise / denom,
-    #     max_raise / denom,
-    #     stack / denom,
-    #     h1_r,
-    #     h2_r,
-    #     h1_s,
-    #     h2_s,
-    #     *board_ranks,
-    #     *board_suits,
-    # ]
-
     if hand_history is not None:
         hist_features = encode_action_history(hand_history, recent_k=recent_k)
         raw_features.extend(float(x) for x in hist_features)
 
     if opp_stats is not None:
         raw_features.extend(float(x) for x in opp_stats.to_feature_vector())
+
+    if include_card_grid:
+        card_flat = encode_card_grid(hole, board).reshape(-1).tolist()
+        full_features = card_flat + raw_features
+    else:
+        full_features = raw_features
 
     vec = np.zeros(state_dim, dtype=np.float32)
     n = min(state_dim, len(raw_features))
@@ -784,7 +816,8 @@ class ChipzenDQNBot(Bot):
         use_epsilon: bool = False,
         epsilon: float = 0.0,
         recent_k: int = 8,
-        device = "cpu"
+        device = "cpu",
+        include_card_grid: bool = False,
     ):
         self.model = model
         self.state_dim = state_dim
@@ -792,6 +825,7 @@ class ChipzenDQNBot(Bot):
         self.use_epsilon = use_epsilon
         self.epsilon = epsilon
         self.recent_k = recent_k
+        self.include_card_grid = include_card_grid
 
         self.last_state_vec: Optional[np.ndarray] = None
         self.last_action_idx: Optional[int] = None
@@ -955,7 +989,8 @@ class ChipzenDQNBot(Bot):
             self.state_dim,
             hand_history=self.hand_history,
             recent_k=self.recent_k,
-            opp_stats=self.opp_stats
+            opp_stats=self.opp_stats,
+            include_card_grid=self.include_card_grid,
         )
 
         if self.use_epsilon and random.random() < self.epsilon:

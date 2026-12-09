@@ -12,6 +12,7 @@ from chipzen import Action, Bot, GameState, ChipzenBot
 from ChipzenEnv import ChipzenPokerEnv, make_heads_up_holdem_env
 from DQNBot import ChipzenDQNBot, game_state_to_features, ConfigurablePokerNet, load_poker_net, INPUT_DIM, ACTION_DIM, HIDDEN_DIMS
 from RuleBots import RandomBot, CallingBot, ManiacBot, ABCBot
+from HybridPokerQNet import HybridPokerQNet, CARD_GRID_DIM
 
 
 def make_baseline_opponents(seed: int = 123) -> List[ChipzenBot]:
@@ -30,6 +31,8 @@ class PokerSelfPlayTrainer:
         state_dim: int,
         action_dim: int,
         hidden_dims: Optional[List[int]] = None,
+        model_type: str = "hybrid",     # "mlp" (ConfigurablePokerNet) or "hybrid" (HybridPokerQNet)
+        card_grid_dim: int = CARD_GRID_DIM,
         pool_size: int = 10,
         max_grad_norm: float = 1.0,
         reward_clip_bb: Optional[float] = 100.0,
@@ -37,6 +40,14 @@ class PokerSelfPlayTrainer:
         lr: float = 3e-4,
         device = "cpu"
     ):
+        self.model_type = model_type.lower().strip()
+        if self.model_type not in {"mlp", "hybrid"}:
+            raise ValueError(f"Unsupported model_type={model_type!r}; expected 'mlp' or 'hybrid'.")
+
+        self.card_grid_dim = card_grid_dim if self.model_type == "hybrid" else 0
+        self.tabular_dim = state_dim
+        self.total_state_dim = self.card_grid_dim + self.tabular_dim
+        
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.hidden_dims = hidden_dims if hidden_dims is not None else [128, 128]
@@ -44,9 +55,13 @@ class PokerSelfPlayTrainer:
         self.reward_clip_bb = reward_clip_bb
         self.tau = tau
 
-        self.current_agent = ConfigurablePokerNet(state_dim, action_dim, self.hidden_dims)
-        self.target_agent = ConfigurablePokerNet(state_dim, action_dim, self.hidden_dims)
-        self.update_target_network()
+        # self.current_agent = ConfigurablePokerNet(state_dim, action_dim, self.hidden_dims)
+        # self.target_agent = ConfigurablePokerNet(state_dim, action_dim, self.hidden_dims)
+
+        self.current_agent = self._build_model()#.to(self.device)
+        self.target_agent = self._build_model()#.to(self.device)
+
+        self.update_target_network(tau=tau)
 
         self.device = device
         self.current_agent.to(self.device)
@@ -76,6 +91,24 @@ class PokerSelfPlayTrainer:
             "epsilon": [],
         }
 
+    @property
+    def use_card_grid(self) -> bool:
+        return self.model_type == "hybrid"
+
+    def _build_model(self) -> nn.Module:
+        """Instantiate a fresh Q-network matching `self.model_type`."""
+        if self.model_type == "hybrid":
+            return HybridPokerQNet(
+                tabular_dim=self.tabular_dim,
+                action_dim=self.action_dim,
+                hidden_dims=self.hidden_dims,
+            )
+        return ConfigurablePokerNet(
+            input_dim=self.tabular_dim,
+            output_dim=self.action_dim,
+            hidden_dims=self.hidden_dims,
+        )
+
     def normalize_reward(self, raw_payout: float, big_blind: float) -> float:
         """Convert raw chip payout into big-blind units with optional clipping."""
         bb = max(float(big_blind), 1e-6)
@@ -92,7 +125,7 @@ class PokerSelfPlayTrainer:
         self.target_agent.eval()
 
     def _snapshot_to_pool(self) -> None:
-        snapshot = ConfigurablePokerNet(self.state_dim, self.action_dim, self.hidden_dims)
+        snapshot = self._build_model()
         snapshot.to(self.device)
         snapshot.load_state_dict(self.current_agent.state_dict())
         snapshot.eval()
@@ -102,10 +135,11 @@ class PokerSelfPlayTrainer:
     def _encode_bot_state(self, bot: ChipzenDQNBot, state: Optional[GameState]) -> np.ndarray:
         return game_state_to_features(
             state,
-            self.state_dim,
+            self.total_state_dim,
             hand_history=bot.hand_history,
             recent_k=bot.recent_k,
             opp_stats=bot.opp_stats,
+            include_card_grid=self.use_card_grid,
         )
 
     def _sample_opponent(self) -> nn.Module:
@@ -155,8 +189,11 @@ class PokerSelfPlayTrainer:
         """Save the final trained neural network and training metadata."""
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
         payload = {
+            "model_type": self.model_type,
             "model_state_dict": self.current_agent.state_dict(),
-            "state_dim": self.state_dim,
+            "state_dim": self.total_state_dim,
+            "tabular_dim": self.tabular_dim,
+            "card_grid_dim": self.card_grid_dim,
             "action_dim": self.action_dim,
             "hidden_dims": self.hidden_dims,
             "max_grad_norm": self.max_grad_norm,
@@ -236,11 +273,12 @@ class PokerSelfPlayTrainer:
         # Persistent tracker across hands against the same opponent
         train_bot = ChipzenDQNBot(
             model=self.current_agent,
-            state_dim=self.state_dim,
+            state_dim=self.total_state_dim,
             action_dim=self.action_dim,
             use_epsilon=True,
             epsilon=self.epsilon,
-            device=self.device
+            device=self.device,
+            include_card_grid=self.use_card_grid,
         )
 
         for episode in range(1, num_episodes + 1):
@@ -251,11 +289,12 @@ class PokerSelfPlayTrainer:
             else:
                 opp_bot = ChipzenDQNBot(
                     model=opponent_model,
-                    state_dim=self.state_dim,
+                    state_dim=self.total_state_dim,
                     action_dim=self.action_dim,
                     use_epsilon=False,
                     epsilon=0.0,
-                    device=self.device
+                    device=self.device,
+                    include_card_grid=self.use_card_grid,
                 )
             hands_against_current_opp = 0
 
@@ -411,6 +450,7 @@ if __name__ == "__main__":
     num_episodes=1000
     # num_episodes=5
     hands_per_opponent = 500
+    model_type = "hybrid"
     state_dim = INPUT_DIM # num input features
     action_dim = ACTION_DIM
     hidden_dims = HIDDEN_DIMS
@@ -423,6 +463,7 @@ if __name__ == "__main__":
         state_dim=state_dim, 
         action_dim=action_dim, 
         hidden_dims=hidden_dims, 
+        model_type=model_type,
         max_grad_norm=10.0, 
         reward_clip_bb=100.0,
         pool_size=pool_size,
