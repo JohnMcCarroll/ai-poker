@@ -23,6 +23,7 @@ def make_baseline_opponents(seed: int = 123) -> List[ChipzenBot]:
         ABCBot(),
     ]
 
+
 class PokerSelfPlayTrainer:
     """Manages self-play training over ChipzenPokerEnv with stabilized DQN updates."""
 
@@ -94,6 +95,96 @@ class PokerSelfPlayTrainer:
     @property
     def use_card_grid(self) -> bool:
         return self.model_type == "hybrid"
+
+    def save_checkpoint(
+        self,
+        output_path: str,
+        episode: int = 0,
+        include_replay_buffer: bool = False,
+    ) -> str:
+        """Save a full resumable training checkpoint (models, optimizer, pool, epsilon, history)."""
+        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+        payload: Dict[str, Any] = {
+            "model_type": self.model_type,
+            "model_state_dict": self.current_agent.state_dict(),
+            "target_state_dict": self.target_agent.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "opponent_pool_state_dicts": [snap.state_dict() for snap in self.opponent_pool],
+            "episode": int(episode),
+            "state_dim": self.total_state_dim,
+            "tabular_dim": self.tabular_dim,
+            "card_grid_dim": self.card_grid_dim,
+            "action_dim": self.action_dim,
+            "hidden_dims": self.hidden_dims,
+            "max_grad_norm": self.max_grad_norm,
+            "reward_clip_bb": self.reward_clip_bb,
+            "tau": self.tau,
+            "epsilon": float(self.epsilon),
+            "history": self.history,
+        }
+        if include_replay_buffer:
+            payload["replay_buffer"] = list(self.memory)
+
+        # Atomic write via temporary file so an interrupted save never corrupts an existing checkpoint
+        tmp_path = f"{output_path}.tmp"
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, output_path)
+        print(f"[Checkpoint] Saved training state at episode {episode} -> {output_path}")
+        return output_path
+
+    def load_checkpoint(self, checkpoint_path: str) -> int:
+        """Restore trainer state from a saved checkpoint and return the next episode index to run."""
+        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+
+        saved_type = checkpoint.get("model_type", "mlp")
+        if saved_type != self.model_type:
+            raise ValueError(
+                f"Checkpoint model_type={saved_type!r} does not match trainer model_type={self.model_type!r}."
+            )
+        if int(checkpoint["state_dim"]) != self.total_state_dim or int(checkpoint["action_dim"]) != self.action_dim:
+            raise ValueError(
+                f"Shape mismatch: checkpoint ({checkpoint['state_dim']}, {checkpoint['action_dim']}) "
+                f"vs trainer ({self.total_state_dim}, {self.action_dim})."
+            )
+
+        self.current_agent.load_state_dict(checkpoint["model_state_dict"])
+        self.current_agent.to(self.device)
+
+        if "target_state_dict" in checkpoint:
+            self.target_agent.load_state_dict(checkpoint["target_state_dict"])
+            self.target_agent.to(self.device)
+            self.target_agent.eval()
+        else:
+            self.update_target_network(tau=1.0)
+
+        if "optimizer_state_dict" in checkpoint:
+            self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+
+        # Restore opponent pool snapshots if present
+        pool_states = checkpoint.get("opponent_pool_state_dicts", [])
+        if pool_states:
+            self.opponent_pool.clear()
+            for state_dict in pool_states:
+                snap = self._build_model().to(self.device)
+                snap.load_state_dict(state_dict)
+                snap.eval()
+                self.opponent_pool.append(snap)
+
+        self.epsilon = float(checkpoint.get("epsilon", self.epsilon))
+        if "history" in checkpoint:
+            self.history = checkpoint["history"]
+
+        if "replay_buffer" in checkpoint:
+            self.memory.clear()
+            self.memory.extend(checkpoint["replay_buffer"])
+
+        last_episode = int(checkpoint.get("episode", 0))
+        print(
+            f"[Checkpoint] Resumed from {checkpoint_path} "
+            f"(completed_ep={last_episode}, eps={self.epsilon:.4f}, "
+            f"pool={len(self.opponent_pool)}, buf={len(self.memory)})"
+        )
+        return last_episode + 1
 
     def _build_model(self) -> nn.Module:
         """Instantiate a fresh Q-network matching `self.model_type`."""
@@ -254,17 +345,39 @@ class PokerSelfPlayTrainer:
         big_blind: int = 100,
         save_path: str = "checkpoints/poker_dqn_final.pt",
         plot_path: str = "checkpoints/training_progress.png",
+        checkpoint_dir: str = "checkpoints",
+        checkpoint_interval: int = 50,
+        resume_from: Optional[str] = None
     ) -> ConfigurablePokerNet:
         """Runs the main training process across self-play episodes."""
+        
+        start_episode = 1
+        if resume_from is not None and os.path.exists(resume_from):
+            start_episode = self.load_checkpoint(resume_from)
+
+        if start_episode > num_episodes:
+            print(f"[Checkpoint] Already completed {start_episode - 1}/{num_episodes} episodes.")
+            return self.current_agent
+
         cz_env: ChipzenPokerEnv = make_heads_up_holdem_env(
             start_stack=10000,
             small_blind=small_blind,
             big_blind=big_blind,
         )
 
-        recent_rewards_bb: deque[float] = deque(maxlen=hands_per_opponent)
-        recent_wins: deque[float] = deque(maxlen=hands_per_opponent)
-        recent_losses: deque[float] = deque(maxlen=hands_per_opponent)
+        # Pre-seed rolling deques from restored history when resuming
+        recent_rewards_bb: deque[float] = deque(
+            self.history["reward_bb"][-hands_per_opponent:],
+            maxlen=hands_per_opponent,
+        )
+        recent_wins: deque[float] = deque(
+            [1.0 if r > 0 else 0.0 for r in self.history["reward_bb"][-hands_per_opponent:]],
+            maxlen=hands_per_opponent,
+        )
+        recent_losses: deque[float] = deque(
+            self.history["loss"][-hands_per_opponent:],
+            maxlen=hands_per_opponent,
+        )
 
         hands_against_current_opp = 0
         opponent_model: Optional[nn.Module] = None
@@ -418,19 +531,26 @@ class PokerSelfPlayTrainer:
             if episode % snapshot_interval == 0:
                 self._snapshot_to_pool()
 
+            if checkpoint_interval > 0 and episode % checkpoint_interval == 0:
+                ep_ckpt_path = os.path.join(checkpoint_dir, f"poker_dqn_ep_{episode:05d}.pt")
+                latest_ckpt_path = os.path.join(checkpoint_dir, "poker_dqn_latest.pt")
+                self.save_checkpoint(ep_ckpt_path, episode=episode, include_replay_buffer=False)
+                self.save_checkpoint(latest_ckpt_path, episode=episode, include_replay_buffer=True)
+
             # if episode % log_interval == 0 or episode == 1:
             print(
                 f"[Ep {episode:4d}/{num_episodes}] "
                 # f"opp={}"
                 f"opp_hand={hands_against_current_opp:3d}/{hands_per_opponent} | "
                 f"roll_reward={rolling_reward_bb:+6.2f}BB | "
+                f"total_winnings={recent_rewards_bb:+6.2f}BB | "
                 f"win_rate={rolling_win_rate:4.2f} | "
                 f"loss={rolling_loss:7.3f} | "
                 f"eps={self.epsilon:.3f} | "
                 f"buf={len(self.memory)}"
             )
 
-        self.save_model(save_path)
+        self.save_checkpoint(save_path, episode=num_episodes, include_replay_buffer=False)
         self.plot_progress(plot_path)
         return self.current_agent
 
