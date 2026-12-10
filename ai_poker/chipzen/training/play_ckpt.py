@@ -2,12 +2,12 @@ import argparse
 import os
 import sys
 from typing import Any, Dict, List, Optional
-
+import torch
 from chipzen import Action, Bot, GameState
 
 # Adjust these imports to match your project layout
 from ChipzenEnv import ChipzenPokerEnv, _format_card, make_heads_up_holdem_env
-from DQNBot import ChipzenDQNBot, load_poker_net, _make_raise_action
+from DQNBot import ChipzenDQNBot, load_poker_net, _make_raise_action, ACTION_DIM
 
 
 def _format_action_label(action: Action, state: GameState) -> str:
@@ -43,7 +43,6 @@ def _format_action_label(action: Action, state: GameState) -> str:
         return f"{verb} {min_raise}"
     return str(action).upper()
 
-
 def _extract_seat_cards(
     dealer: Any,
     obs: Dict[str, Any],
@@ -67,6 +66,35 @@ def _extract_seat_cards(
         return [_format_card(c) for c in obs_holes[seat]]
 
     return list(fallback_cards) if fallback_cards else []
+
+def build_bot_from_checkpoint(
+    checkpoint_path: str,
+    device: str | torch.device = "cpu",
+    use_epsilon: bool = False,
+    epsilon: float = 0.0,
+) -> ChipzenDQNBot:
+    """Load a checkpoint (MLP or Hybrid) and wrap it in a ready-to-play ChipzenDQNBot."""
+    model, checkpoint = load_poker_net(
+        checkpoint_path,
+        map_location=str(device),
+        device=device,
+    )
+    model_type = str(checkpoint.get("model_type", "mlp")).lower().strip()
+    is_hybrid = model_type == "hybrid"
+
+    # Total flat vector length (e.g., 81 for MLP, 336 + 81 = 417 for Hybrid)
+    state_dim = int(checkpoint["state_dim"])
+    action_dim = int(checkpoint.get("action_dim", ACTION_DIM))
+
+    return ChipzenDQNBot(
+        model=model,
+        state_dim=state_dim,
+        action_dim=action_dim,
+        use_epsilon=use_epsilon,
+        epsilon=epsilon,
+        device=device,
+        include_card_grid=is_hybrid,
+    )
 
 
 class HumanTUIBot(Bot):
@@ -217,9 +245,10 @@ def play_match_tui(
     human_seat: Optional[int] = None,
     epsilon: float = 0.0,
 ) -> None:
-    model, meta = load_poker_net(checkpoint_path)
-    state_dim = int(meta["state_dim"])
-    action_dim = int(meta["action_dim"])
+    # model, ckpt = load_poker_net(checkpoint_path)
+    ai_bot = build_bot_from_checkpoint(checkpoint_path)
+    # state_dim = int(ckpt["state_dim"])
+    # action_dim = int(ckpt["action_dim"])
 
     cz_env: ChipzenPokerEnv = make_heads_up_holdem_env(
         start_stack=start_stack,
@@ -228,16 +257,16 @@ def play_match_tui(
     )
 
     human_bot = HumanTUIBot(player_name="You")
-    ai_bot = ChipzenDQNBot(
-        model=model,
-        state_dim=state_dim,
-        action_dim=action_dim,
-        use_epsilon=(epsilon > 0.0),
-        epsilon=epsilon,
-    )
+    # ai_bot = ChipzenDQNBot(
+    #     model=model,
+    #     state_dim=state_dim,
+    #     action_dim=action_dim,
+    #     use_epsilon=(epsilon > 0.0),
+    #     epsilon=epsilon,
+    # )
 
     total_human_profit = 0
-    print(f"Loaded model from {checkpoint_path} (state_dim={state_dim}, action_dim={action_dim}).")
+    print(f"Loaded model from {checkpoint_path}")# (state_dim={state_dim}, action_dim={action_dim}).")
 
     for hand_num in range(1, num_hands + 1):
         if hasattr(cz_env.dealer, "button") and hasattr(cz_env.dealer, "num_players"):

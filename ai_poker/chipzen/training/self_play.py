@@ -543,7 +543,7 @@ class PokerSelfPlayTrainer:
                 # f"opp={}"
                 f"opp_hand={hands_against_current_opp:3d}/{hands_per_opponent} | "
                 f"roll_reward={rolling_reward_bb:+6.2f}BB | "
-                f"total_winnings={recent_rewards_bb:+6.2f}BB | "
+                # f"total_winnings={recent_rewards_bb:+6.2f}BB | "
                 f"win_rate={rolling_win_rate:4.2f} | "
                 f"loss={rolling_loss:7.3f} | "
                 f"eps={self.epsilon:.3f} | "
@@ -576,6 +576,9 @@ if __name__ == "__main__":
     hidden_dims = HIDDEN_DIMS
     pool_size = 8
 
+    ckpt_interval = 50
+    ckpt_path = "/home/john/projects/poker_ai/checkpoints/poker_dqn_ep_00001.pt"
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # device = "cpu"
 
@@ -594,6 +597,8 @@ if __name__ == "__main__":
         hands_per_opponent=hands_per_opponent,
         snapshot_interval=10,
         log_interval=100,
+        checkpoint_interval=ckpt_interval
+        # resume_from=ckpt_path
     )
 
     end_time = time.perf_counter()

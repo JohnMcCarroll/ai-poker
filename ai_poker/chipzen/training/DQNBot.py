@@ -8,6 +8,7 @@ from chipzen import Action, Bot, GameState
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
+from HybridPokerQNet import HybridPokerQNet
 
 
 _PHASE_TO_ID = {
@@ -336,14 +337,31 @@ class ConfigurablePokerNet(nn.Module):
         return self.network(x)
 
 
-def load_poker_net(checkpoint_path: str, map_location: str = "cpu", device = "cpu") -> Tuple[ConfigurablePokerNet, Dict[str, Any]]:
-    """Load a saved ConfigurablePokerNet checkpoint and metadata."""
+def load_poker_net(
+    checkpoint_path: str, 
+    map_location: str = "cpu", 
+    device: str | torch.device = "cpu"
+    ) -> Tuple[nn.Module, Dict[str, Any]]:
+    """Load a saved ConfigurablePokerNet or HybridPokerQNet checkpoint and metadata."""
     checkpoint = torch.load(checkpoint_path, map_location=map_location)
-    model = ConfigurablePokerNet(
-        input_dim=checkpoint["state_dim"],
-        output_dim=checkpoint["action_dim"],
-        hidden_dims=checkpoint.get("hidden_dims", HIDDEN_DIMS),
-    )
+    model_type = str(checkpoint.get("model_type", "hybrid")).lower().strip()
+    action_dim = int(checkpoint.get("action_dim", ACTION_DIM))
+    hidden_dims = checkpoint.get("hidden_dims", HIDDEN_DIMS)
+
+    if model_type == "hybrid":
+        tabular_dim = int(checkpoint.get("tabular_dim", int(checkpoint["state_dim"]) - CARD_GRID_DIM))
+        model: nn.Module = HybridPokerQNet(
+            tabular_dim=tabular_dim,
+            action_dim=action_dim,
+            hidden_dims=hidden_dims,
+        )
+    else:
+        model = ConfigurablePokerNet(
+            input_dim=int(checkpoint["state_dim"]),
+            output_dim=action_dim,
+            hidden_dims=hidden_dims,
+        )
+
     model.load_state_dict(checkpoint["model_state_dict"])
     # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
@@ -801,7 +819,7 @@ def game_state_to_features(
 
     vec = np.zeros(state_dim, dtype=np.float32)
     n = min(state_dim, len(raw_features))
-    vec[:n] = np.asarray(raw_features[:n], dtype=np.float32)
+    vec[:n] = np.asarray(full_features[:n], dtype=np.float32)
     return vec
 
 
