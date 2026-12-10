@@ -11,7 +11,7 @@ from chipzen import Action, Bot, GameState, ChipzenBot
 
 from ChipzenEnv import ChipzenPokerEnv, make_heads_up_holdem_env
 from DQNBot import ChipzenDQNBot, game_state_to_features, ConfigurablePokerNet, load_poker_net, INPUT_DIM, ACTION_DIM, HIDDEN_DIMS
-from RuleBots import RandomBot, CallingBot, ManiacBot, ABCBot
+from RuleBots import RandomBot, CallingBot, ManiacBot, ABCBot, chipzen_action_to_index
 from HybridPokerQNet import HybridPokerQNet, CARD_GRID_DIM
 
 
@@ -75,7 +75,7 @@ class PokerSelfPlayTrainer:
         self.baseline_opponent_pool = make_baseline_opponents(42)
         self._snapshot_to_pool()
 
-        self.memory: deque[Tuple[np.ndarray, int, float, np.ndarray, float]] = deque(maxlen=20000)
+        self.memory: deque[Tuple[np.ndarray, int, float, np.ndarray, float]] = deque(maxlen=40000)
         self.batch_size = 512
         # self.gamma = 0.99
         self.gamma = 0.0
@@ -336,9 +336,9 @@ class PokerSelfPlayTrainer:
         self,
         num_episodes: int = 500,            # episode is a match against one opponent
         hands_per_opponent: int = 200,      # num hands played per match
-        updates_per_hand: int = 2,
+        updates_per_hand: int = 8,
         update_every_hands: int = 1,
-        snapshot_interval: int = 5,         # save target network to opponent pool every X episodes
+        snapshot_interval: int = 10,         # save target network to opponent pool every X episodes
         target_update_interval: int = 100,  # target network update per X hands
         log_interval: int = 25,
         small_blind: int = 50,
@@ -347,8 +347,9 @@ class PokerSelfPlayTrainer:
         plot_path: str = "checkpoints/training_progress.png",
         checkpoint_dir: str = "checkpoints",
         checkpoint_interval: int = 50,
-        resume_from: Optional[str] = None
-    ) -> ConfigurablePokerNet:
+        resume_from: Optional[str] = None,
+        record_opponent_transitions: bool = True,
+    ) -> nn.Module:
         """Runs the main training process across self-play episodes."""
         
         start_episode = 1
@@ -397,10 +398,23 @@ class PokerSelfPlayTrainer:
         for episode in range(1, num_episodes + 1):
             # if opponent_model is None or opp_bot is None:# or hands_against_current_opp >= hands_per_opponent:
             opponent_model = self._sample_opponent()
-            if isinstance(opponent_model, ChipzenBot):
-                opp_bot = opponent_model
+            is_rule_bot = isinstance(opponent_model, ChipzenBot)
+
+            if is_rule_bot:
+                opp_rule_bot = opponent_model
+                # Mirror tracker keeps opp-perspective hand_history & opp_stats accurate for rule bots
+                opp_tracker_bot = ChipzenDQNBot(
+                    model=self.current_agent,
+                    state_dim=self.total_state_dim,
+                    action_dim=self.action_dim,
+                    use_epsilon=False,
+                    epsilon=0.0,
+                    device=self.device,
+                    include_card_grid=self.use_card_grid,
+                )
             else:
-                opp_bot = ChipzenDQNBot(
+                opp_rule_bot = None
+                opp_tracker_bot = ChipzenDQNBot(
                     model=opponent_model,
                     state_dim=self.total_state_dim,
                     action_dim=self.action_dim,
@@ -410,22 +424,28 @@ class PokerSelfPlayTrainer:
                     include_card_grid=self.use_card_grid,
                 )
             hands_against_current_opp = 0
+            rolling_reward_bb = 0.0
+            rolling_win_rate = 0.0
+            rolling_loss = 0.0
 
             for hand_num in range(hands_per_opponent):
-
                 hands_against_current_opp += 1
                 train_bot.epsilon = self.epsilon
 
                 agent_seat = random.randint(0, 1)
+                opp_seat = 1 - agent_seat
+                seat_trackers = {agent_seat: train_bot, opp_seat: opp_tracker_bot}
 
                 obs, state = cz_env.reset()
                 done = [False] * len(obs.get("stacks", [True, True]))
                 payouts = [0] * len(done)
 
-                hand_transitions: List[Tuple[np.ndarray, int, np.ndarray, float]] = []
-                pending_state_vec: Optional[np.ndarray] = None
-                pending_action_idx: Optional[int] = None
-                episode_reward_bb = 0.0
+                hand_transitions: Dict[int, List[Tuple[np.ndarray, int, np.ndarray, float]]] = {
+                    0: [],
+                    1: [],
+                }
+                pending_state_vec: Dict[int, Optional[np.ndarray]] = {0: None, 1: None}
+                pending_action_idx: Dict[int, Optional[int]] = {0: None, 1: None}
                 episode_losses: List[float] = []
 
                 while not all(done):
@@ -433,68 +453,81 @@ class PokerSelfPlayTrainer:
                     if acting_seat < 0 or state is None:
                         break
 
-                    # Resolve the previous decision's next_state now that control is back with train_bot
-                    if pending_state_vec is not None and pending_action_idx is not None:
-                        next_vec = self._encode_bot_state(train_bot, state)
-                        hand_transitions.append(
-                            (pending_state_vec, pending_action_idx, next_vec, 0.0)
+                    active_tracker = seat_trackers[acting_seat]
+
+                    # Resolve the acting seat's previous decision now that control returned to it
+                    if (
+                        pending_state_vec[acting_seat] is not None
+                        and pending_action_idx[acting_seat] is not None
+                    ):
+                        next_vec = self._encode_bot_state(active_tracker, state)
+                        hand_transitions[acting_seat].append(
+                            (
+                                pending_state_vec[acting_seat],  # type: ignore[arg-type]
+                                pending_action_idx[acting_seat],  # type: ignore[arg-type]
+                                next_vec,
+                                0.0,
+                            )
                         )
-                        # self.memory.append(
-                        #     (pending_state_vec, pending_action_idx, 0.0, next_vec, 0.0)
-                        # )
-                        # loss_val = self.train_step()
-                        # if loss_val is not None:
-                        #     episode_losses.append(loss_val)
-                        pending_state_vec = None
-                        pending_action_idx = None
+                        pending_state_vec[acting_seat] = None
+                        pending_action_idx[acting_seat] = None
 
                     if acting_seat == agent_seat:
                         action, action_idx = train_bot.decide_with_index(state)
                         state_vec = train_bot.last_state_vec
+                    elif opp_rule_bot is not None:
+                        # Update opp_tracker_bot's history/stats and encode opp's perspective state
+                        opp_tracker_bot._update_history_before_decision(state)
+                        state_vec = self._encode_bot_state(opp_tracker_bot, state)
+                        action = opp_rule_bot.decide(state)
+                        action_idx = chipzen_action_to_index(action, state)
+                        opp_tracker_bot._record_own_action(state, action)
                     else:
-                        action = opp_bot.decide(state)
-                        action_idx = None
-                        state_vec = None
+                        action, action_idx = opp_tracker_bot.decide_with_index(state)
+                        state_vec = opp_tracker_bot.last_state_vec
 
                     obs, next_state, payouts, done = cz_env.step_action(action)
                     is_hand_done = float(all(done))
 
-                    if acting_seat == agent_seat and state_vec is not None and action_idx is not None:
+                    if state_vec is not None and action_idx is not None:
                         if is_hand_done:
-                            next_vec = self._encode_bot_state(train_bot, next_state)
-                            hand_transitions.append((state_vec, action_idx, next_vec, 1.0))
-                            # raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
-                            # reward_bb = self.normalize_reward(raw_payout, big_blind)
-                            # episode_reward_bb += reward_bb
-                            # self.memory.append((state_vec, action_idx, reward_bb, next_vec, 1.0))
-                            # loss_val = self.train_step()
-                            # if loss_val is not None:
-                            #     episode_losses.append(loss_val)
+                            next_vec = self._encode_bot_state(active_tracker, next_state)
+                            hand_transitions[acting_seat].append(
+                                (state_vec, action_idx, next_vec, 1.0)
+                            )
                         else:
-                            pending_state_vec = state_vec
-                            pending_action_idx = action_idx
+                            pending_state_vec[acting_seat] = state_vec
+                            pending_action_idx[acting_seat] = action_idx
 
                     state = next_state
 
                 # If the hand ended after an opponent action while train_bot had a pending decision,
                 # close that final transition using the terminal state.
-                if pending_state_vec is not None and pending_action_idx is not None:
-                    next_vec = self._encode_bot_state(train_bot, state)
-                    hand_transitions.append((pending_state_vec, pending_action_idx, next_vec, 1.0))
-                    # raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
-                    # reward_bb = self.normalize_reward(raw_payout, big_blind)
-                    # episode_reward_bb += reward_bb
-                    # self.memory.append((pending_state_vec, pending_action_idx, reward_bb, next_vec, 1.0))
-                    # loss_val = self.train_step()
-                    # if loss_val is not None:
-                    #     episode_losses.append(loss_val)
+                # Close any pending transitions for both seats at hand end
+                for seat in (0, 1):
+                    if pending_state_vec[seat] is not None and pending_action_idx[seat] is not None:
+                        next_vec = self._encode_bot_state(seat_trackers[seat], state)
+                        hand_transitions[seat].append(
+                            (
+                                pending_state_vec[seat],  # type: ignore[arg-type]
+                                pending_action_idx[seat],  # type: ignore[arg-type]
+                                next_vec,
+                                1.0,
+                            )
+                        )
 
-                raw_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
-                hand_reward_bb = self.normalize_reward(raw_payout, big_blind)
-                episode_reward_bb = hand_reward_bb
+                # Commit transitions for train_bot's seat
+                agent_payout = payouts[agent_seat] if agent_seat < len(payouts) else 0.0
+                agent_reward_bb = self.normalize_reward(agent_payout, big_blind)
+                for s_vec, a_idx, n_vec, done_flag in hand_transitions[agent_seat]:
+                    self.memory.append((s_vec, a_idx, agent_reward_bb, n_vec, done_flag))
 
-                for s_vec, a_idx, n_vec, done_flag in hand_transitions:
-                    self.memory.append((s_vec, a_idx, hand_reward_bb, n_vec, done_flag))
+                # Commit transitions for opp_bot's seat
+                if record_opponent_transitions:
+                    opp_payout = payouts[opp_seat] if opp_seat < len(payouts) else 0.0
+                    opp_reward_bb = self.normalize_reward(opp_payout, big_blind)
+                    for s_vec, a_idx, n_vec, done_flag in hand_transitions[opp_seat]:
+                        self.memory.append((s_vec, a_idx, opp_reward_bb, n_vec, done_flag))
 
                 # train model
                 if hand_num % update_every_hands == 0:
@@ -504,8 +537,8 @@ class PokerSelfPlayTrainer:
                             episode_losses.append(loss_val)
 
                 mean_ep_loss = float(np.mean(episode_losses)) if episode_losses else 0.0
-                recent_rewards_bb.append(episode_reward_bb)
-                recent_wins.append(1.0 if episode_reward_bb > 0 else 0.0)
+                recent_rewards_bb.append(agent_reward_bb)
+                recent_wins.append(1.0 if agent_reward_bb > 0 else 0.0)
                 if episode_losses:
                     recent_losses.append(mean_ep_loss)
 
@@ -514,7 +547,7 @@ class PokerSelfPlayTrainer:
                 rolling_loss = float(np.mean(recent_losses)) if recent_losses else 0.0
 
                 self.history["episode"].append(float(episode))
-                self.history["reward_bb"].append(episode_reward_bb)
+                self.history["reward_bb"].append(agent_reward_bb)
                 self.history["rolling_reward_bb"].append(rolling_reward_bb)
                 self.history["win_rate"].append(rolling_win_rate)
                 self.history["loss"].append(rolling_loss)
@@ -537,13 +570,10 @@ class PokerSelfPlayTrainer:
                 self.save_checkpoint(ep_ckpt_path, episode=episode, include_replay_buffer=False)
                 self.save_checkpoint(latest_ckpt_path, episode=episode, include_replay_buffer=True)
 
-            # if episode % log_interval == 0 or episode == 1:
             print(
                 f"[Ep {episode:4d}/{num_episodes}] "
-                # f"opp={}"
                 f"opp_hand={hands_against_current_opp:3d}/{hands_per_opponent} | "
                 f"roll_reward={rolling_reward_bb:+6.2f}BB | "
-                # f"total_winnings={recent_rewards_bb:+6.2f}BB | "
                 f"win_rate={rolling_win_rate:4.2f} | "
                 f"loss={rolling_loss:7.3f} | "
                 f"eps={self.epsilon:.3f} | "

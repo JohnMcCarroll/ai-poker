@@ -24,6 +24,47 @@ _RANK_STR_TO_INT = {
     "A": 14,
 }
 
+_RAISE_POT_MULTIPLIERS = [0.1, 0.333, 0.5, 0.667, 1.0, 1.333, 1.5, 2.0, 3.0, 5.0]
+
+
+def chipzen_action_to_index(action: Action, state: GameState) -> int:
+    """Map a Chipzen Action back onto the closest discrete policy index [0..29]."""
+    to_call = int(
+        getattr(state, "to_call", None)
+        if getattr(state, "to_call", None) is not None
+        else (getattr(state, "call_amount", 0) or 0)
+    )
+    pot = max(int(getattr(state, "pot", 0) or 0), 1)
+
+    kind_raw = (
+        getattr(action, "kind", None)
+        or getattr(action, "action", None)
+        or getattr(action, "type", None)
+        or str(action)
+    )
+    kind = str(kind_raw).lower().removeprefix("actionkind.").removeprefix("action.")
+
+    if kind == "fold":
+        return random.choice([0,1,2,3,4,5,6,7,8,9])  # Fold bucket [0..9]
+
+    if kind == "check" or (kind == "call" and to_call == 0):
+        return random.choice([10,11,12,13,14,15,16,17,18,19])  # Check/call bucket [10..19]
+
+    if kind == "call":
+        return random.choice([10,11,12,13,14,15,16,17,18,19])
+
+    # Bet / raise bucket [20..29]: match closest pot-fraction multiplier
+    amount = getattr(action, "amount", None)
+    if amount is None:
+        amount = getattr(action, "value", None)
+    target = float(amount) if amount is not None else float(getattr(state, "min_raise", 0) or 0)
+    ratio = target / float(pot)
+
+    best_offset = min(
+        range(len(_RAISE_POT_MULTIPLIERS)),
+        key=lambda i: abs(_RAISE_POT_MULTIPLIERS[i] - ratio),
+    )
+    return 20 + best_offset
 
 def _valid_action_names(state: GameState) -> set[str]:
     raw = getattr(state, "valid_actions", None) or []
