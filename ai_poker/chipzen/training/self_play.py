@@ -134,7 +134,7 @@ class PokerSelfPlayTrainer:
 
     def load_checkpoint(self, checkpoint_path: str) -> int:
         """Restore trainer state from a saved checkpoint and return the next episode index to run."""
-        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+        checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
 
         saved_type = checkpoint.get("model_type", "mlp")
         if saved_type != self.model_type:
@@ -247,33 +247,92 @@ class PokerSelfPlayTrainer:
         batch = random.sample(self.memory, self.batch_size)
         states, actions, rewards, next_states, dones = zip(*batch)
 
-        states_t = torch.from_numpy(np.asarray(states, dtype=np.float32)).to(self.device)
-        actions_t = torch.tensor(actions, dtype=torch.long).to(self.device)
-        rewards_t = torch.tensor(rewards, dtype=torch.float32).to(self.device)
-        next_states_t = torch.from_numpy(np.asarray(next_states, dtype=np.float32)).to(self.device)
-        dones_t = torch.tensor(dones, dtype=torch.float32).to(self.device)
+        states_t = torch.from_numpy(np.asarray(states, dtype=np.float32)).to(self.device, non_blocking=True)
+        actions_t = torch.tensor(actions, dtype=torch.long, device=self.device)
+        rewards_t = torch.tensor(rewards, dtype=torch.float32, device=self.device)
 
-        self.current_agent.train()
-        q_values = self.current_agent(states_t)
-        state_action_values = q_values.gather(1, actions_t.unsqueeze(1)).squeeze(1)
+        use_bf16 = (
+            isinstance(self.device, torch.device)
+            and self.device.type == "cuda"
+            and torch.cuda.is_bf16_supported()
+        )
 
-        # Double DQN target + physical stack bound clamp
-        self.current_agent.eval()
-        with torch.no_grad():
-            next_actions = torch.argmax(self.current_agent(next_states_t), dim=1, keepdim=True)
-            next_q_values = self.target_agent(next_states_t).gather(1, next_actions).squeeze(1)
-            target_values = rewards_t + (self.gamma * next_q_values * (1.0 - dones_t))
+        # Compute TD targets (skip next_state forward passes completely when gamma == 0.0)
+        if self.gamma > 0.0:
+            next_states_t = torch.from_numpy(np.asarray(next_states, dtype=np.float32)).to(
+                self.device, non_blocking=True
+            )
+            dones_t = torch.tensor(dones, dtype=torch.float32, device=self.device)
+
+            self.current_agent.eval()
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                next_q_online = self.current_agent(next_states_t)
+                next_actions = torch.argmax(next_q_online, dim=1, keepdim=True)
+                next_q_values = self.target_agent(next_states_t).gather(1, next_actions).squeeze(1)
+                target_values = rewards_t + (self.gamma * next_q_values * (1.0 - dones_t))
+        else:
+            target_values = rewards_t
+
+        if self.reward_clip_bb is not None:
             target_values = torch.clamp(target_values, -self.reward_clip_bb, self.reward_clip_bb)
 
         self.current_agent.train()
-        loss = self.criterion(state_action_values, target_values)
-        self.optimizer.zero_grad()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            q_values = self.current_agent(states_t)
+            num_actions = q_values.size(1)
+
+            if actions_t.numel() > 0:
+                bad = (actions_t < 0) | (actions_t >= num_actions)
+                if bad.any():
+                    bad_vals = actions_t[bad].detach().cpu().tolist()[:10]
+                    raise ValueError(
+                        f"Out-of-range action indices in batch: {bad_vals} "
+                        f"for action_dim={num_actions}."
+                    )
+
+            # 13-action space: 0=fold, 1=check, 2=call, 3..12=raise sizes
+            fold_mask = actions_t == 0
+            check_mask = actions_t == 1
+            call_mask = actions_t == 2
+            raise_mask = actions_t >= 3
+
+            total_n = float(states_t.size(0))
+            loss = q_values.new_zeros(())
+
+            if fold_mask.any():
+                fold_preds = q_values[fold_mask, 0]
+                loss = loss + (fold_mask.sum().float() / total_n) * self.criterion(
+                    fold_preds, target_values[fold_mask]
+                )
+
+            if check_mask.any():
+                check_preds = q_values[check_mask, 1]
+                loss = loss + (check_mask.sum().float() / total_n) * self.criterion(
+                    check_preds, target_values[check_mask]
+                )
+
+            if call_mask.any():
+                call_preds = q_values[call_mask, 2]
+                loss = loss + (call_mask.sum().float() / total_n) * self.criterion(
+                    call_preds, target_values[call_mask]
+                )
+
+            if raise_mask.any():
+                raise_idx = actions_t[raise_mask].unsqueeze(1)
+                raise_preds = q_values[raise_mask].gather(1, raise_idx).squeeze(1)
+                loss = loss + (raise_mask.sum().float() / total_n) * self.criterion(
+                    raise_preds, target_values[raise_mask]
+                )
+
+        self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         if self.max_grad_norm is not None and self.max_grad_norm > 0:
             torch.nn.utils.clip_grad_norm_(self.current_agent.parameters(), max_norm=self.max_grad_norm)
         self.optimizer.step()
-        # Soft Polyak target update after every gradient step
-        self.update_target_network()
+
+        if self.gamma > 0.0:
+            self.update_target_network()
+
         return float(loss.item())
 
     def save_model(self, output_path: str = "checkpoints/poker_dqn_final.pt") -> str:
@@ -605,9 +664,10 @@ if __name__ == "__main__":
     action_dim = ACTION_DIM
     hidden_dims = HIDDEN_DIMS
     pool_size = 8
+    updates_per_hand = 4
 
-    ckpt_interval = 50
-    ckpt_path = "/home/john/projects/poker_ai/checkpoints/poker_dqn_ep_00001.pt"
+    ckpt_interval = 25
+    ckpt_path = "/home/john/projects/poker_ai/ai-poker/checkpoints/poker_dqn_ep_00300.pt"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # device = "cpu"
@@ -627,8 +687,9 @@ if __name__ == "__main__":
         hands_per_opponent=hands_per_opponent,
         snapshot_interval=10,
         log_interval=100,
-        checkpoint_interval=ckpt_interval
-        # resume_from=ckpt_path
+        checkpoint_interval=ckpt_interval,
+        # resume_from=ckpt_path,
+        updates_per_hand=updates_per_hand
     )
 
     end_time = time.perf_counter()

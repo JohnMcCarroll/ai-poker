@@ -370,10 +370,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-
 if __name__ == "__main__":
 
-    checkpoint = "/home/john/projects/poker_ai/ai-poker/checkpoints/poker_dqn_final.pt"
+    checkpoint = "/home/john/projects/poker_ai/ai-poker/checkpoints/poker_dqn_ep_00200.pt"
     hands = 100
     stack = 10000
     sb = 50

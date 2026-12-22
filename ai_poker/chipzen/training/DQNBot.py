@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from HybridPokerQNet import HybridPokerQNet
+from RuleBots import chipzen_action_to_index
 
 
 _PHASE_TO_ID = {
@@ -64,8 +65,8 @@ ACT_BET_RAISE = 3
 
 # NN size
 INPUT_DIM = 81
-ACTION_DIM = 30
-HIDDEN_DIMS = [128]*50
+ACTION_DIM = 13
+HIDDEN_DIMS = [128]*5
 
 from collections import Counter
 
@@ -92,6 +93,38 @@ CARD_GRID_DIM = 6 * 4 * 14  # 336
 
 _SUIT_TO_ROW = {"c": 0, "d": 1, "h": 2, "s": 3}
 
+
+import numpy as np
+
+def compute_valid_action_mask(state: Any, action_dim: int = 13) -> np.ndarray:
+    """Boolean mask of shape (action_dim,) for legal discrete indices in `state`."""
+    mask = np.zeros(action_dim, dtype=bool)
+
+    to_call = int(getattr(state, "to_call", 0) or 0)
+    min_raise = int(getattr(state, "min_raise", 0) or 0)
+    max_raise = int(getattr(state, "max_raise", 0) or 0)
+    valid_actions = {str(a).lower() for a in (getattr(state, "valid_actions", None) or [])}
+
+    can_fold = to_call > 0 and ("fold" in valid_actions or not valid_actions)
+    can_check = ("check" in valid_actions) or (to_call == 0) or not valid_actions
+    can_call = ("call" in valid_actions) or (to_call == 0) or not valid_actions
+    can_raise = (max_raise > max(to_call, min_raise - 1)) and (
+        ("raise" in valid_actions) or ("bet" in valid_actions) or not valid_actions
+    )
+
+    if can_fold:
+        mask[0] = True
+    if can_check:
+        mask[1] = True
+    if can_call:
+        mask[2] = True
+    if can_raise:
+        mask[3:action_dim] = True
+
+    # Safety net: never return an all-False mask
+    if not mask.any():
+        mask[1:3] = True
+    return mask
 
 def encode_card_grid(hole: List[Any], board: List[Any]) -> np.ndarray:
     """Encode hole and board cards into a (6, 4, 14) binary float32 tensor.
@@ -343,7 +376,7 @@ def load_poker_net(
     device: str | torch.device = "cpu"
     ) -> Tuple[nn.Module, Dict[str, Any]]:
     """Load a saved ConfigurablePokerNet or HybridPokerQNet checkpoint and metadata."""
-    checkpoint = torch.load(checkpoint_path, map_location=map_location)
+    checkpoint = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
     model_type = str(checkpoint.get("model_type", "hybrid")).lower().strip()
     action_dim = int(checkpoint.get("action_dim", ACTION_DIM))
     hidden_dims = checkpoint.get("hidden_dims", HIDDEN_DIMS)
@@ -682,37 +715,40 @@ def action_index_to_chipzen(action_idx: int, state: GameState, action_dim: int =
             return Action.check()
         return Action.fold()
 
-    # check / fold
-    if action_idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]:
+    # fold
+    if action_idx in [0]:
         if to_call > 0 and "fold" in valid:
             return Action.fold()
         return passive_action()
 
-    # check / call
-    if action_idx in [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]:
+    # check
+    if action_idx in [1]:
+        return passive_action()
+
+    if action_idx in [2]:
         return passive_action()
 
     # raise
     if can_raise:
-        if action_idx == 20:
+        if action_idx == 3:
             target = 0.1*pot
-        if action_idx == 21:
+        if action_idx == 4:
             target = 0.333*pot
-        if action_idx == 22:
+        if action_idx == 5:
             target = 0.5*pot
-        if action_idx == 23:
+        if action_idx == 6:
             target = 0.667*pot
-        if action_idx == 24:
+        if action_idx == 7:
             target = pot
-        if action_idx == 25:
+        if action_idx == 8:
             target = 1.333*pot
-        if action_idx == 26:
+        if action_idx == 9:
             target = 1.5*pot
-        if action_idx == 27:
+        if action_idx == 10:
             target = 2.0*pot
-        if action_idx == 28:
+        if action_idx == 11:
             target = 3.0*pot
-        if action_idx == 29:
+        if action_idx == 12:
             target = 5.0*pot
         return _make_raise_action(target, min_raise, max_raise)
 
@@ -1000,7 +1036,36 @@ class ChipzenDQNBot(Bot):
         self._post_action_pot = pot + chips_added
         self._post_action_opp_stack = opp_stack
 
+    def _sample_balanced_valid_action(
+        self,
+        valid_mask: np.ndarray,
+        valid_indices: np.ndarray,
+        action_dim: int = 12,
+    ) -> int:
+        """Sample evenly across available action categories (fold, check/call, raise)."""
+        if valid_indices.size == 0:
+            return 1 if action_dim > 1 else 0
+
+        buckets: List[np.ndarray] = []
+        if action_dim > 0 and valid_mask[0]:
+            buckets.append(np.array([0], dtype=np.int64))
+        if action_dim > 1 and valid_mask[1]:
+            buckets.append(np.array([1], dtype=np.int64))
+        if action_dim > 2 and valid_mask[2]:
+            buckets.append(np.array([2], dtype=np.int64))
+        if action_dim > 3:
+            raise_indices = valid_indices[valid_indices >= 3]
+            if raise_indices.size > 0:
+                buckets.append(raise_indices)
+
+        if not buckets:
+            return int(random.choice(valid_indices.tolist()))
+
+        chosen_bucket = buckets[random.randrange(len(buckets))]
+        return int(chosen_bucket[random.randrange(chosen_bucket.size)])
+
     def decide_with_index(self, state: GameState) -> Tuple[Action, int]:
+
         self._update_history_before_decision(state)
         state_vec = game_state_to_features(
             state,
@@ -1010,24 +1075,31 @@ class ChipzenDQNBot(Bot):
             opp_stats=self.opp_stats,
             include_card_grid=self.include_card_grid,
         )
+        valid_mask = compute_valid_action_mask(state, self.action_dim)
+        valid_indices = np.flatnonzero(valid_mask)
 
         if self.use_epsilon and random.random() < self.epsilon:
-            action_idx = random.randint(0, self.action_dim - 1)
+            action_idx = self._sample_balanced_valid_action(valid_mask, valid_indices, self.action_dim)
         else:
             was_training = self.model.training
             self.model.eval()
             with torch.no_grad():
                 state_tensor = torch.from_numpy(state_vec).unsqueeze(0).to(self.device)
                 q_values = self.model(state_tensor)
-                action_idx = int(torch.argmax(q_values, dim=1).item())
             if was_training:
                 self.model.train()
 
-        action = action_index_to_chipzen(action_idx, state, self.action_dim)
+            mask_t = torch.from_numpy(valid_mask).to(device=q_values.device, dtype=torch.bool)
+            masked_q = q_values.masked_fill(~mask_t, torch.finfo(q_values.dtype).min)
+            action_idx = int(torch.argmax(masked_q, dim=-1).item())
+
+        action = action_index_to_chipzen(action_idx, state, action_dim=self.action_dim)
+        executed_idx = chipzen_action_to_index(action, state)  # canonicalizes if engine clamped/remapped
+
         self._record_own_action(state, action)
         self.last_state_vec = state_vec
-        self.last_action_idx = action_idx
-        return action, action_idx
+        self.last_action_idx = executed_idx
+        return action, executed_idx
 
     def decide(self, state: GameState) -> Action:
         action, _ = self.decide_with_index(state)

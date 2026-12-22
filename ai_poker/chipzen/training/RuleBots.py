@@ -45,13 +45,13 @@ def chipzen_action_to_index(action: Action, state: GameState) -> int:
     kind = str(kind_raw).lower().removeprefix("actionkind.").removeprefix("action.")
 
     if kind == "fold":
-        return random.choice([0,1,2,3,4,5,6,7,8,9])  # Fold bucket [0..9]
+        return random.choice([0])  # Fold bucket [0..9]
 
     if kind == "check" or (kind == "call" and to_call == 0):
-        return random.choice([10,11,12,13,14,15,16,17,18,19])  # Check/call bucket [10..19]
+        return random.choice([1])  # Check/call bucket [10..19]
 
     if kind == "call":
-        return random.choice([10,11,12,13,14,15,16,17,18,19])
+        return random.choice([2])
 
     # Bet / raise bucket [20..29]: match closest pot-fraction multiplier
     amount = getattr(action, "amount", None)
@@ -64,7 +64,7 @@ def chipzen_action_to_index(action: Action, state: GameState) -> int:
         range(len(_RAISE_POT_MULTIPLIERS)),
         key=lambda i: abs(_RAISE_POT_MULTIPLIERS[i] - ratio),
     )
-    return 20 + best_offset
+    return 2 + best_offset
 
 def _valid_action_names(state: GameState) -> set[str]:
     raw = getattr(state, "valid_actions", None) or []
