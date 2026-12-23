@@ -608,7 +608,7 @@ class OpponentStatsTracker:
         """Encode the 10 opponent stats (plus sample-size confidence) as float32 features."""
         stats = self.compute_stats_dict()
         af_scaled = min(stats["AF"] / 5.0, 1.0)
-        sample_conf = min(self.counters["num_hands"] / 50.0, 1.0)
+        sample_conf = min(self.counters["num_hands"] / 500.0, 1.0)
 
         return np.array(
             [
