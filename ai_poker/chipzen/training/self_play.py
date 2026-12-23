@@ -667,7 +667,7 @@ if __name__ == "__main__":
     updates_per_hand = 4
 
     ckpt_interval = 25
-    ckpt_path = "/home/john/projects/poker_ai/ai-poker/checkpoints/poker_dqn_ep_00300.pt"
+    ckpt_path = "/home/john/projects/poker_ai/ai-poker/checkpoints/poker_dqn_ep_00050.pt"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # device = "cpu"

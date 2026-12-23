@@ -25,18 +25,19 @@ from RuleBots import ABCBot, CallingBot, ManiacBot, RandomBot
 
 
 _ACTION_BUCKETS: List[Tuple[str, range]] = [
-    ("fold (0-9)", range(0, 10)),
-    ("check/call (10-19)", range(10, 20)),
-    ("10% bet (20)", range(20, 21)),
-    ("33% bet (21)", range(21, 22)),
-    ("50% bet (22)", range(22, 23)),
-    ("67% bet (23)", range(23, 24)),
-    ("100% pot (24)", range(24, 25)),
-    ("133% pot (25)", range(25, 26)),
-    ("150% pot (26)", range(26, 27)),
-    ("200% pot (27)", range(27, 28)),
-    ("300% pot (28)", range(28, 29)),
-    ("500% pot (29)", range(29, 30)),
+    ("fold (0)", range(0, 1)),
+    ("check (1)", range(1, 2)),
+    ("call (2)", range(2, 3)),
+    ("10% bet (3)", range(3, 4)),
+    ("33% bet (4)", range(4, 5)),
+    ("50% bet (5)", range(5, 6)),
+    ("67% bet (6)", range(6, 7)),
+    ("100% pot (7)", range(7, 8)),
+    ("133% pot (8)", range(8, 9)),
+    ("150% pot (9)", range(9, 10)),
+    ("200% pot (10)", range(10, 11)),
+    ("300% pot (11)", range(11, 12)),
+    ("500% pot (12)", range(12, 13)),
 ]
 
 
@@ -498,6 +499,17 @@ def evaluate_q_values(
         print("             " + " | ".join(bucket_parts[6:]))
         print(f"  Argmax action_idx={best_idx} (Q={q_vals[best_idx]:+.3f})")
 
+def _seed_everything(seed: int, deterministic_torch: bool = False) -> None:
+    os.environ.setdefault("PYTHONHASHSEED", str(seed))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if deterministic_torch:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=True)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark saved DQN poker checkpoint.")
@@ -522,6 +534,7 @@ def main() -> None:
     state_dim = int(ckpt.get("state_dim", CARD_GRID_DIM if include_card_grid else 81))
     action_dim = int(ckpt.get("action_dim", ACTION_DIM))
 
+    _seed_everything(args.seed, False)
     rng = random.Random(args.seed)
     hand_seeds = [rng.randint(0, 2**31 - 1) for _ in range(args.hands)]
     agent_seats = [idx % 2 for idx in range(args.hands)]

@@ -522,3 +522,30 @@ def test_masked_next_q_target_ignores_huge_illegal_action_logit():
     bootstrapped = q_next.gather(1, next_actions).squeeze(1)
     targets = rewards + gamma * bootstrapped * (1.0 - dones)
     assert torch.allclose(targets, rewards + gamma * 1.2)
+
+def test_load_checkpoint_filters_stale_replay_actions(tmp_path):
+    trainer = _make_trainer(model_type="hybrid")
+    trainer.action_dim = 13
+
+    vec = np.zeros(trainer.total_state_dim, dtype=np.float32)
+    ckpt_path = tmp_path / "stale_buf.pt"
+    torch.save(
+        {
+            "model_type": "hybrid",
+            "model_state_dict": trainer.current_agent.state_dict(),
+            "target_state_dict": trainer.target_agent.state_dict(),
+            "optimizer_state_dict": trainer.optimizer.state_dict(),
+            "episode": 1,
+            "state_dim": trainer.total_state_dim,
+            "action_dim": 13,
+            "replay_buffer": [
+                (vec, 2, 1.0, vec, 1.0),    # valid for 13-dim
+                (vec, 22, 1.0, vec, 1.0),   # stale 30-dim index
+                (vec, -1, 0.0, vec, 1.0),   # invalid
+            ],
+        },
+        ckpt_path,
+    )
+
+    trainer.load_checkpoint(str(ckpt_path))
+    assert [item[1] for item in trainer.memory] == [2]
