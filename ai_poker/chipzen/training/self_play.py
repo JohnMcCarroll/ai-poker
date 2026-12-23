@@ -231,7 +231,7 @@ class PokerSelfPlayTrainer:
     def _encode_bot_state(self, bot: ChipzenDQNBot, state: Optional[GameState]) -> np.ndarray:
         return game_state_to_features(
             state,
-            self.total_state_dim,
+            self.tabular_dim,
             hand_history=bot.hand_history,
             recent_k=bot.recent_k,
             opp_stats=bot.opp_stats,
@@ -451,7 +451,7 @@ class PokerSelfPlayTrainer:
         # Persistent tracker across hands against the same opponent
         train_bot = ChipzenDQNBot(
             model=self.current_agent,
-            state_dim=self.total_state_dim,
+            state_dim=self.tabular_dim,
             action_dim=self.action_dim,
             use_epsilon=True,
             epsilon=self.epsilon,
@@ -469,7 +469,7 @@ class PokerSelfPlayTrainer:
                 # Mirror tracker keeps opp-perspective hand_history & opp_stats accurate for rule bots
                 opp_tracker_bot = ChipzenDQNBot(
                     model=self.current_agent,
-                    state_dim=self.total_state_dim,
+                    state_dim=self.tabular_dim,
                     action_dim=self.action_dim,
                     use_epsilon=False,
                     epsilon=0.0,
@@ -480,7 +480,7 @@ class PokerSelfPlayTrainer:
                 opp_rule_bot = None
                 opp_tracker_bot = ChipzenDQNBot(
                     model=opponent_model,
-                    state_dim=self.total_state_dim,
+                    state_dim=self.tabular_dim,
                     action_dim=self.action_dim,
                     use_epsilon=False,
                     epsilon=0.0,

@@ -16,6 +16,9 @@ class HybridPokerQNet(nn.Module):
         hidden_dims: list[int] | None = None,
     ):
         super().__init__()
+        self.tabular_dim = int(tabular_dim)
+        self.action_dim = int(action_dim)
+
         if hidden_dims is None:
             hidden_dims = [128, 128]
 
@@ -55,11 +58,23 @@ class HybridPokerQNet(nn.Module):
         ) -> torch.Tensor:
 
         if tab_features is None:
+            expected_dim = CARD_GRID_DIM + self.tabular_dim
+            if x.ndim != 2 or x.shape[1] != expected_dim:
+                raise RuntimeError(
+                    f"Expected flat hybrid input of shape (B, {expected_dim}), got {tuple(x.shape)}"
+                )
             # Unpack flat vector: first 336 floats are (6, 4, 14) card tensor
             card_grid = x[:, :CARD_GRID_DIM].view(-1, *CARD_GRID_SHAPE)
             tab_features = x[:, CARD_GRID_DIM:]
         else:
-            card_grid = x
+            if x.ndim == 2 and x.shape[1] == CARD_GRID_DIM:
+                card_grid = x.reshape(-1, *CARD_GRID_SHAPE)
+            else:
+                card_grid = x
+            if tab_features.ndim != 2 or tab_features.shape[1] != self.tabular_dim:
+                raise RuntimeError(
+                    f"Expected tab_features of shape (B, {self.tabular_dim}), got {tuple(tab_features.shape)}"
+                )
 
         c_rank = torch.relu(self.conv_rank(card_grid)).flatten(1)
         c_suit = torch.relu(self.conv_suit(card_grid)).flatten(1)

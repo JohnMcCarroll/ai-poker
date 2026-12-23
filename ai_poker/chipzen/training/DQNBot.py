@@ -783,7 +783,7 @@ def game_state_to_features(
     hand_history: Optional[List[Any]] = None,
     recent_k: int = 8,
     opp_stats: Optional[OpponentStatsTracker] = None,
-    include_card_grid: bool = False
+    include_card_grid: bool = True
 ) -> np.ndarray:
     """Convert a Chipzen GameState (and optional tracked hand history) into a float32 vector."""
     if state is None:
@@ -795,8 +795,8 @@ def game_state_to_features(
         if getattr(state, "to_call", None) is not None
         else (getattr(state, "call_amount", 0) or 0)
     )
-    min_raise = float(getattr(state, "min_raise", 0) or 0)
-    max_raise = float(getattr(state, "max_raise", 0) or 0)
+    # min_raise = float(getattr(state, "min_raise", 0) or 0)
+    # max_raise = float(getattr(state, "max_raise", 0) or 0)
     stack = float(
         getattr(state, "your_stack", None)
         if getattr(state, "your_stack", None) is not None
@@ -847,16 +847,22 @@ def game_state_to_features(
     if opp_stats is not None:
         raw_features.extend(float(x) for x in opp_stats.to_feature_vector())
 
-    if include_card_grid:
-        card_flat = encode_card_grid(hole, board).reshape(-1).tolist()
-        full_features = card_flat + raw_features
-    else:
-        full_features = raw_features
+    # if include_card_grid:
+    #     card_flat = encode_card_grid(hole, board).reshape(-1).tolist()
+    #     full_features = card_flat + raw_features
+    # else:
+    #     full_features = raw_features
 
-    vec = np.zeros(state_dim, dtype=np.float32)
-    n = min(state_dim, len(raw_features))
-    vec[:n] = np.asarray(full_features[:n], dtype=np.float32)
-    return vec
+    tab_vec = np.zeros(state_dim, dtype=np.float32)
+    n_tab = min(state_dim, len(raw_features))
+    if n_tab > 0:
+        tab_vec[:n_tab] = np.asarray(raw_features[:n_tab], dtype=np.float32)
+
+    if not include_card_grid:
+        return tab_vec
+
+    card_flat = encode_card_grid(hole, board).astype(np.float32, copy=False).reshape(-1)
+    return np.concatenate([card_flat, tab_vec], axis=0)
 
 
 class ChipzenDQNBot(Bot):

@@ -694,7 +694,7 @@ def test_game_state_to_features_tabular_and_hybrid_accuracy():
 
     hybrid_feat = game_state_to_features(
         state,
-        state_dim=CARD_GRID_DIM + 81,
+        state_dim=81,
         hand_history=[],
         recent_k=8,
         opp_stats=opp_stats,
