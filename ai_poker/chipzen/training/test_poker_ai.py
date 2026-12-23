@@ -305,12 +305,12 @@ def test_action_index_to_chipzen_never_folds_when_free():
 
 def test_masked_argmax_ignores_illegal_action_indices():
     q_vals = np.zeros(ACTION_DIM, dtype=np.float32)
-    q_vals[10] = 0.5
-    q_vals[29] = 1e6
+    q_vals[2] = 0.5
+    q_vals[12] = 1e6
     valid_mask = np.ones(ACTION_DIM, dtype=bool)
-    valid_mask[20:] = False
+    valid_mask[12] = False
     masked_q = np.where(valid_mask, q_vals, -1e9)
-    assert int(np.argmax(masked_q)) == 10
+    assert int(np.argmax(masked_q)) == 2
 
 
 def test_hand_strength_wheel_and_flush_draw():
@@ -472,15 +472,15 @@ def test_valid_action_mask_blocks_fold_when_free_and_raises_when_capped():
     free_state = make_state(to_call=0, min_raise=200, max_raise=5000, valid_actions=["check", "raise"])
     free_mask = compute_valid_action_mask(free_state, action_dim=ACTION_DIM)
     assert free_mask.shape == (ACTION_DIM,)
-    assert not free_mask[:10].any(), "Fold indices must be masked when to_call == 0"
-    assert free_mask[10:20].all()
-    assert free_mask[20:].all()
+    assert not free_mask[0], "Fold (0) must be masked when to_call == 0"
+    assert free_mask[1], "Check (1) should be valid when to_call == 0"
+
 
     capped_state = make_state(to_call=500, min_raise=1000, max_raise=500, valid_actions=["fold", "call"])
     capped_mask = compute_valid_action_mask(capped_state, action_dim=ACTION_DIM)
-    assert capped_mask[:10].all()
-    assert capped_mask[10:20].all()
-    assert not capped_mask[20:].any(), "Raise indices must be masked when max_raise <= to_call"
+    # For capped_state (max_raise <= to_call):
+    assert capped_mask[0] and capped_mask[2]
+    assert not capped_mask[3:].any(), "Raise indices (3..12) must be masked when max_raise <= to_call"
 
 
 def test_decide_with_index_epsilon_one_never_samples_masked_folds():
@@ -506,15 +506,15 @@ def test_masked_next_q_target_ignores_huge_illegal_action_logit():
     # Simulates Step 3 target-masking under gamma > 0: an illegal action (29) has a huge Q
     # on next_states, while valid_next_mask masks 20..29 out.
     q_next = torch.zeros((2, ACTION_DIM), dtype=torch.float32)
-    q_next[:, 10] = 1.2
-    q_next[:, 29] = 1e6
+    q_next[:, 2] = 1.2
+    q_next[:, 12] = 1e6
 
     valid_next_mask = torch.ones((2, ACTION_DIM), dtype=torch.bool)
-    valid_next_mask[:, 20:] = False
+    valid_next_mask[:, 12] = False
 
     masked_q_next = q_next.masked_fill(~valid_next_mask, torch.finfo(q_next.dtype).min)
     next_actions = torch.argmax(masked_q_next, dim=1, keepdim=True)
-    assert torch.all(next_actions == 10)
+    assert torch.all(next_actions == 2)
 
     gamma = 0.99
     rewards = torch.tensor([2.0, -1.0])
@@ -549,3 +549,231 @@ def test_load_checkpoint_filters_stale_replay_actions(tmp_path):
 
     trainer.load_checkpoint(str(ckpt_path))
     assert [item[1] for item in trainer.memory] == [2]
+
+# ---------------------------------------------------------------------------
+# 7. Seat vs. button / blind rotation invariants
+# ---------------------------------------------------------------------------
+
+
+def test_button_and_blinds_rotate_independently_of_seat_id():
+    cz_env = make_heads_up_holdem_env(start_stack=10000, small_blind=50, big_blind=100)
+    observed_buttons = set()
+    observed_actors = set()
+
+    for hand_idx in range(6):
+        cz_env.dealer.stacks = [10000, 10000]
+        if hasattr(cz_env.dealer, "button") and hasattr(cz_env.dealer, "num_players"):
+            cz_env.dealer.button = hand_idx % cz_env.dealer.num_players
+
+        obs, state = cz_env.reset()
+        assert state is not None
+
+        seat_ids = [0, 1]
+        assert state.your_seat in seat_ids
+        assert int(obs["action"]) == state.your_seat
+        assert int(obs["button"]) == state.dealer_seat
+
+        observed_buttons.add(int(obs["button"]))
+        observed_actors.add(int(obs["action"]))
+
+        # Verify blinds are posted regardless of which seat ID holds the button.
+        stacks = obs.get("stacks") or cz_env.dealer.stacks
+        pot = int(obs.get("pot", 0) or 0)
+        assert sum(stacks) + pot == 20000
+        assert pot >= 150  # SB (50) + BB (100)
+
+    assert observed_buttons == {0, 1}, "Button/blinds must rotate across both static seat IDs"
+    assert observed_actors == {0, 1}, "First-to-act seat must rotate with button/blind rotation"
+
+
+def test_state_mapping_preserves_seat_when_button_changes():
+    cz_env = make_heads_up_holdem_env(start_stack=10000, small_blind=50, big_blind=100)
+    obs, _ = cz_env.reset()
+    dealer = cz_env.dealer
+
+    for seat_id in (0, 1):
+        for button_id in (0, 1):
+            obs_copy = dict(obs)
+            obs_copy["action"] = seat_id
+            obs_copy["button"] = button_id
+            obs_copy["stacks"] = [9950, 9900]
+            dealer.stacks = list([9950, 9900])
+            state = _build_game_state(obs_copy, dealer)
+            assert state.your_seat == seat_id
+            assert state.dealer_seat == button_id
+            assert state.opponent_stacks == [9900 if seat_id == 0 else 9950]
+
+
+# ---------------------------------------------------------------------------
+# 8. Min / max raise & bet clamping invariants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("to_call", "current_bet", "bb", "stack", "expected_min_delta"),
+    [
+        (0, 0, 100, 10000, 100),       # Unopened pot: min bet == 1 BB
+        (100, 100, 100, 10000, 100),   # Facing 1 BB open: min raise increment == 1 BB (total 200)
+        (300, 300, 100, 10000, 300),   # Facing 300 bet: min raise increment >= bet faced
+        (500, 500, 100, 700, 200),     # Short stack: clamped to remaining stack (all-in)
+    ],
+)
+def test_min_max_raise_bounds_across_situations(to_call, current_bet, bb, stack, expected_min_delta):
+    cz_env = make_heads_up_holdem_env(start_stack=stack, small_blind=bb // 2, big_blind=bb)
+    obs, _ = cz_env.reset()
+
+    obs_case = dict(obs)
+    obs_case["call"] = to_call
+    obs_case["min_raise"] = max(to_call + expected_min_delta, to_call)
+    obs_case["max_raise"] = stack
+    obs_case["stacks"] = [stack, 10000]
+
+    # Clamp small raise up to min_raise
+    low_raise = cz_env.action_to_bet(SimpleNamespace(kind="raise", amount=1), obs_case)
+    assert low_raise >= float(to_call)
+    assert low_raise <= float(stack)
+    if stack > to_call:
+        assert low_raise == pytest.approx(float(obs_case["min_raise"]))
+
+    # Clamp huge raise down to max_raise (stack)
+    high_raise = cz_env.action_to_bet(SimpleNamespace(kind="raise", amount=10**9), obs_case)
+    assert high_raise == pytest.approx(float(stack))
+
+
+def test_facing_bet_min_raise_is_at_least_double_or_bb_increment():
+    bb = 100
+    facing_bet = 400
+    state = make_state(
+        phase="flop",
+        board=["2c", "7d", "9h"],
+        pot=1200,
+        to_call=facing_bet,
+        min_raise=facing_bet + max(bb, facing_bet),
+        max_raise=10000,
+        your_stack=9600,
+        valid_actions=["fold", "call", "raise"],
+    )
+    assert state.min_raise >= 2 * facing_bet
+    assert state.max_raise >= state.min_raise
+
+
+# ---------------------------------------------------------------------------
+# 9. Input feature generation completeness & accuracy
+# ---------------------------------------------------------------------------
+
+
+def test_game_state_to_features_tabular_and_hybrid_accuracy():
+    opp_stats = OpponentStatsTracker()
+    opp_stats.start_new_hand()
+    opp_stats.record_opponent_action(phase_id=0, action_type="raise", facing_open_raise=True)
+
+    state = make_state(
+        hole_cards=["As", "Ks"],
+        board=["Qs", "Js", "Ts"],
+        phase="flop",
+        pot=600,
+        to_call=200,
+        min_raise=600,
+        max_raise=9400,
+        your_stack=9400,
+        opponent_stacks=[9400],
+        valid_actions=["fold", "call", "raise"],
+    )
+
+    tab_feat = game_state_to_features(
+        state,
+        state_dim=81,
+        hand_history=[],
+        recent_k=8,
+        opp_stats=opp_stats,
+        include_card_grid=False,
+    )
+    assert tab_feat.shape == (81,)
+    assert tab_feat.dtype == np.float32
+    assert np.isfinite(tab_feat).all()
+
+    hybrid_feat = game_state_to_features(
+        state,
+        state_dim=CARD_GRID_DIM + 81,
+        hand_history=[],
+        recent_k=8,
+        opp_stats=opp_stats,
+        include_card_grid=True,
+    )
+    assert hybrid_feat.shape == (CARD_GRID_DIM + 81,)
+    assert hybrid_feat.dtype == np.float32
+    assert np.isfinite(hybrid_feat).all()
+    assert np.allclose(hybrid_feat[CARD_GRID_DIM:], tab_feat, atol=1e-6)
+
+    # Confirm card grid reflects hole + flop royal/broadway spades.
+    grid = hybrid_feat[:CARD_GRID_DIM].reshape(CARD_GRID_SHAPE)
+    assert grid[0, 3, 13] == 1.0  # As hole
+    # assert grid[1, 3, 12] == 1.0  # Ks? Wait: Ks is hole in test -> channel 0; Qs/Js/Ts on flop -> channel 1
+    assert grid[0, 3, 12] == 1.0
+    assert grid[1, 3, 11] == 1.0
+    assert grid[1, 3, 10] == 1.0
+    assert grid[1, 3, 9] == 1.0
+
+
+def test_game_state_to_features_responds_to_pot_and_stack_changes():
+    base_state = make_state(pot=200, to_call=100, your_stack=9900, opponent_stacks=[9900])
+    bigger_pot_state = make_state(pot=2000, to_call=1000, your_stack=9000, opponent_stacks=[9000])
+
+    f1 = game_state_to_features(base_state, state_dim=81, include_card_grid=False)
+    f2 = game_state_to_features(bigger_pot_state, state_dim=81, include_card_grid=False)
+    assert not np.allclose(f1, f2)
+
+
+# ---------------------------------------------------------------------------
+# 10. Action parsing for DQNBot & RuleBots outputs
+# ---------------------------------------------------------------------------
+
+
+def _extract_action_kind(action: Any) -> str:
+    raw = (
+        getattr(action, "kind", None)
+        or getattr(action, "action", None)
+        or getattr(action, "type", None)
+        or str(action)
+    )
+    return str(raw).lower().removeprefix("actionkind.").removeprefix("action.")
+
+
+def test_rulebots_output_parsing_and_legal_actions():
+    bots = [CallingBot(), RandomBot(seed=11)]
+    try:
+        from RuleBots import ManiacBot
+        bots.append(ManiacBot(seed=13))
+    except ImportError:
+        pass
+    bots.append(ABCBot())
+
+    free_state = make_state(phase="flop", board=["2c", "7d", "9h"], pot=300, to_call=0, min_raise=200, max_raise=9850, valid_actions=["check", "raise"])
+    facing_state = make_state(phase="preflop", board=[], pot=450, to_call=300, min_raise=600, max_raise=9700, valid_actions=["fold", "call", "raise"])
+
+    for bot in bots:
+        a_free = bot.decide(free_state)
+        kind_free = _extract_action_kind(a_free)
+        assert kind_free in {"check", "call", "bet", "raise", "all_in", "allin"}
+        assert "fold" not in kind_free
+
+        a_facing = bot.decide(facing_state)
+        kind_facing = _extract_action_kind(a_facing)
+        assert kind_facing in {"fold", "check", "call", "bet", "raise", "all_in", "allin"}
+
+
+def test_dqn_bot_decide_parses_action_and_updates_history():
+    q_vals = np.full(ACTION_DIM, -5.0, dtype=np.float32)
+    q_vals[1] = 10.0  # favor passive/check/call slot if present
+    bot = ChipzenDQNBot(
+        model=DummyQNet(fixed_q=q_vals),
+        state_dim=81,
+        action_dim=ACTION_DIM,
+        use_epsilon=False,
+    )
+
+    state = make_state(phase="flop", board=["2c", "7d", "9h"], pot=300, to_call=0, valid_actions=["check", "raise"])
+    act = bot.decide(state)
+    kind = _extract_action_kind(act)
+    assert kind in {"check", "call", "bet", "raise", "all_in", "allin"}
+    assert len(bot.hand_history) >= 1

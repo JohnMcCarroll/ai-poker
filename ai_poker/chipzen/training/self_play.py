@@ -175,8 +175,13 @@ class PokerSelfPlayTrainer:
             self.history = checkpoint["history"]
 
         if "replay_buffer" in checkpoint:
+            raw_buf = checkpoint.get("replay_buffer") or []
+            valid_buf = [
+                item for item in raw_buf
+                if isinstance(item, (tuple, list)) and len(item) >= 2 and (0 <= int(item[1]) < self.action_dim)
+            ]
             self.memory.clear()
-            self.memory.extend(checkpoint["replay_buffer"])
+            self.memory.extend(valid_buf)
 
         last_episode = int(checkpoint.get("episode", 0))
         print(
