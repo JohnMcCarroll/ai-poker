@@ -531,7 +531,8 @@ def main() -> None:
     model, ckpt = load_poker_net(args.checkpoint, map_location=str(device), device=device)
     model_type = str(ckpt.get("model_type", "mlp")).lower().strip()
     include_card_grid = model_type == "hybrid"
-    state_dim = int(ckpt.get("state_dim", CARD_GRID_DIM if include_card_grid else 81))
+    state_dim = int(ckpt.get("tabular_dim", 81))
+    # print(ckpt.keys())
     action_dim = int(ckpt.get("action_dim", ACTION_DIM))
 
     _seed_everything(args.seed, False)
