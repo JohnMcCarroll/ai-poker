@@ -160,6 +160,7 @@ class TreeRingBuffer:
 
 
 OnHandRecordsCallback = Callable[["OpponentSpec", int, List[TreeTransition]], None]
+OnHandRingCallback = Callable[["OpponentSpec", int, TreeRingBuffer], None]
 
 
 # ---------------------------------------------------------------------------
@@ -302,8 +303,8 @@ class _BatchedCheckpointPolicy:
         best_indices: List[int] = []
         use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         with torch.inference_mode():
-            for start in range(0, len(states), chunk_size):
-                end = min(start + chunk_size, len(states))
+            for start in range(0, len(states), max(1, chunk_size)):
+                end = min(start + max(1, chunk_size), len(states))
                 x = torch.from_numpy(feats[start:end]).to(self.device, non_blocking=True)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     q_vals = self.model(x).float().cpu().numpy()
@@ -446,32 +447,66 @@ def restore_dealer_snapshot(scratch_env: ChipzenPokerEnv, snap: DealerSnapshot) 
 
 
 # ---------------------------------------------------------------------------
-# Semi Depth-First Exhaustive Tree Search (Batched Checkpoint Opponents)
+# Child-Batched Semi Depth-First Search (Checkpoint Opponents)
 # ---------------------------------------------------------------------------
 
 
-def _advance_opponent_dfs(
+@dataclass
+class _FrontierChild:
+    act_idx: int
+    snap: DealerSnapshot
+    steps_taken: int = 0
+    finished: bool = False
+
+
+def _advance_frontier_opponents_batched(
     scratch_env: ChipzenPokerEnv,
-    obs: Dict[str, Any],
-    state: Any,
-    done: List[bool],
-    payouts: List[float],
+    frontier: List[_FrontierChild],
     hero_seat: int,
     policy: _BatchedCheckpointPolicy,
-    max_steps: int = 64,
-) -> Tuple[Dict[str, Any], Any, List[bool], List[float]]:
-    steps = 0
-    while not all(done) and steps < max_steps:
-        actor = int(obs.get("action", -1))
-        if actor < 0 or state is None or actor == hero_seat:
+    max_opp_steps: int = 64,
+    opp_step_batch_size: int = 256,
+    batch_chunk_size: int = 512,
+) -> None:
+    """Advance all frontier children in lockstep waves, batching opponent decisions."""
+    cap = max(1, int(opp_step_batch_size))
+    for _ in range(max_opp_steps):
+        pending: List[_FrontierChild] = []
+        pending_states: List[Any] = []
+
+        for child in frontier:
+            if child.finished or child.steps_taken >= max_opp_steps:
+                child.finished = True
+                continue
+            snap = child.snap
+            if all(snap.done) or snap.state is None:
+                child.finished = True
+                continue
+            actor = int(snap.obs.get("action", -1))
+            if actor < 0 or actor == hero_seat:
+                child.finished = True
+                continue
+            pending.append(child)
+            pending_states.append(snap.state)
+            if len(pending) >= cap:
+                break
+
+        if not pending:
             break
-        act_idx = policy.decide_batch([state], chunk_size=1)[0]
-        opp_action = action_index_to_chipzen(act_idx, state, action_dim=policy.action_dim)
-        obs, state, payouts, done = scratch_env.step_action(opp_action)
-        done = list(done) if isinstance(done, (list, tuple)) else [bool(done)]
-        payouts = list(payouts) if isinstance(payouts, (list, tuple)) else [float(payouts)]
-        steps += 1
-    return obs, state, done, payouts
+
+        act_indices = policy.decide_batch(pending_states, chunk_size=batch_chunk_size)
+        for child, act_idx in zip(pending, act_indices):
+            restore_dealer_snapshot(scratch_env, child.snap)
+            opp_action = action_index_to_chipzen(
+                act_idx, child.snap.state, action_dim=policy.action_dim
+            )
+            obs, state, payouts, done = scratch_env.step_action(opp_action)
+            done_list = list(done) if isinstance(done, (list, tuple)) else [bool(done)]
+            payouts_list = list(payouts) if isinstance(payouts, (list, tuple)) else [float(payouts)]
+            child.snap = capture_dealer_snapshot(scratch_env, obs, state, done_list, payouts_list)
+            child.steps_taken += 1
+            if all(done_list) or state is None:
+                child.finished = True
 
 
 def _plan_hand_semi_dfs_checkpoint(
@@ -489,36 +524,32 @@ def _plan_hand_semi_dfs_checkpoint(
     max_depth: int,
     record_all_nodes: bool,
     ring_out: TreeRingBuffer,
-    pending_checkpoint_nodes: Optional[List[Tuple[DealerSnapshot, int, Optional[str]]]] = None,
+    child_batch_size: int = 64,
+    opp_step_batch_size: int = 256,
+    batch_chunk_size: int = 512,
+    max_opp_steps: int = 64,
 ) -> float:
-    """Exhaustive semi-DFS over a hand using DealerSnapshot + pooled scratch_env.
-
-    If `pending_checkpoint_nodes` is provided, collects frontier nodes at the
-    current depth for a batched opponent pass before recursing into children.
-    """
+    """Exhaustive semi-DFS with child-batched opponent rollouts and pooled scratch_env."""
     restore_dealer_snapshot(scratch_env, root_snap)
-    obs, state, done, payouts = _advance_opponent_dfs(
+    root_frontier = [_FrontierChild(act_idx=-1, snap=root_snap)]
+    _advance_frontier_opponents_batched(
         scratch_env=scratch_env,
-        obs=dict(root_snap.obs),
-        state=copy.deepcopy(root_snap.state),
-        done=list(root_snap.done),
-        payouts=list(root_snap.payouts),
+        frontier=root_frontier,
         hero_seat=hero_seat,
         policy=policy,
+        max_opp_steps=max_opp_steps,
+        opp_step_batch_size=opp_step_batch_size,
+        batch_chunk_size=batch_chunk_size,
     )
-
-    if all(done) or state is None or root_snap.obs is None:
-        hp = float(payouts[hero_seat]) if hero_seat < len(payouts) else 0.0
+    advanced_root = root_frontier[0].snap
+    if all(advanced_root.done) or advanced_root.state is None:
+        hp = float(advanced_root.payouts[hero_seat]) if hero_seat < len(advanced_root.payouts) else 0.0
         return hp / max(big_blind, 1e-6)
 
-    depth = int(root_snap.obs.get("_depth", 0)) if False else 0
-    return _dfs_recurse(
+    return _dfs_recurse_child_batched(
         hand_idx=hand_idx,
         scratch_env=scratch_env,
-        obs=obs,
-        state=state,
-        done=done,
-        payouts=payouts,
+        node_snap=advanced_root,
         hero_seat=hero_seat,
         opp_stats_readonly=opp_stats_readonly,
         policy=policy,
@@ -528,20 +559,21 @@ def _plan_hand_semi_dfs_checkpoint(
         action_dim=action_dim,
         include_card_grid=include_card_grid,
         street_root_phase=None,
-        depth=depth,
+        depth=0,
         max_depth=max_depth,
         record_all_nodes=record_all_nodes,
         ring_out=ring_out,
+        child_batch_size=child_batch_size,
+        opp_step_batch_size=opp_step_batch_size,
+        batch_chunk_size=batch_chunk_size,
+        max_opp_steps=max_opp_steps,
     )
 
 
-def _dfs_recurse(
+def _dfs_recurse_child_batched(
     hand_idx: int,
     scratch_env: ChipzenPokerEnv,
-    obs: Dict[str, Any],
-    state: Any,
-    done: List[bool],
-    payouts: List[float],
+    node_snap: DealerSnapshot,
     hero_seat: int,
     opp_stats_readonly: OpponentStatsTracker,
     policy: _BatchedCheckpointPolicy,
@@ -555,7 +587,15 @@ def _dfs_recurse(
     max_depth: int,
     record_all_nodes: bool,
     ring_out: TreeRingBuffer,
+    child_batch_size: int,
+    opp_step_batch_size: int,
+    batch_chunk_size: int,
+    max_opp_steps: int,
 ) -> float:
+    done = node_snap.done
+    state = node_snap.state
+    payouts = node_snap.payouts
+
     if all(done) or state is None or depth >= max_depth:
         hp = float(payouts[hero_seat]) if hero_seat < len(payouts) else 0.0
         return hp / max(big_blind, 1e-6)
@@ -573,56 +613,67 @@ def _dfs_recurse(
         hp = float(payouts[hero_seat]) if hero_seat < len(payouts) else 0.0
         return hp / max(big_blind, 1e-6)
 
-    # Capture compact snapshot once before branching; eagerly discard after loop.
-    parent_snap = capture_dealer_snapshot(scratch_env, obs, state, done, payouts)
     action_q: Dict[int, float] = {}
+    batch_cap = max(1, int(child_batch_size))
 
-    for act_idx in candidate_actions:
-        restore_dealer_snapshot(scratch_env, parent_snap)
-        cz_act = action_index_to_chipzen(act_idx, parent_snap.state, action_dim=action_dim)
-        b_obs, b_state, b_payouts, b_done = scratch_env.step_action(cz_act)
-        b_done_list = list(b_done) if isinstance(b_done, (list, tuple)) else [bool(b_done)]
-        b_payouts_list = list(b_payouts) if isinstance(b_payouts, (list, tuple)) else [float(b_payouts)]
+    for start in range(0, len(candidate_actions), batch_cap):
+        chunk_actions = candidate_actions[start : start + batch_cap]
+        frontier: List[_FrontierChild] = []
 
-        if all(b_done_list) or b_state is None:
-            hp = float(b_payouts_list[hero_seat]) if hero_seat < len(b_payouts_list) else 0.0
-            action_q[act_idx] = hp / max(big_blind, 1e-6)
-            continue
+        for act_idx in chunk_actions:
+            restore_dealer_snapshot(scratch_env, node_snap)
+            cz_act = action_index_to_chipzen(act_idx, state, action_dim=action_dim)
+            b_obs, b_state, b_payouts, b_done = scratch_env.step_action(cz_act)
+            b_done_list = list(b_done) if isinstance(b_done, (list, tuple)) else [bool(b_done)]
+            b_payouts_list = list(b_payouts) if isinstance(b_payouts, (list, tuple)) else [float(b_payouts)]
+            child_snap = capture_dealer_snapshot(scratch_env, b_obs, b_state, b_done_list, b_payouts_list)
+            finished = all(b_done_list) or b_state is None
+            frontier.append(_FrontierChild(act_idx=act_idx, snap=child_snap, finished=finished))
 
-        b_obs, b_state, b_done_list, b_payouts_list = _advance_opponent_dfs(
+        _advance_frontier_opponents_batched(
             scratch_env=scratch_env,
-            obs=b_obs,
-            state=b_state,
-            done=b_done_list,
-            payouts=b_payouts_list,
+            frontier=frontier,
             hero_seat=hero_seat,
             policy=policy,
+            max_opp_steps=max_opp_steps,
+            opp_step_batch_size=opp_step_batch_size,
+            batch_chunk_size=batch_chunk_size,
         )
-        action_q[act_idx] = _dfs_recurse(
-            hand_idx=hand_idx,
-            scratch_env=scratch_env,
-            obs=b_obs,
-            state=b_state,
-            done=b_done_list,
-            payouts=b_payouts_list,
-            hero_seat=hero_seat,
-            opp_stats_readonly=opp_stats_readonly,
-            policy=policy,
-            strategy=strategy,
-            big_blind=big_blind,
-            state_dim=state_dim,
-            action_dim=action_dim,
-            include_card_grid=include_card_grid,
-            street_root_phase=phase,
-            depth=depth + 1,
-            max_depth=max_depth,
-            record_all_nodes=record_all_nodes,
-            ring_out=ring_out,
-        )
+
+        for child in frontier:
+            c_snap = child.snap
+            if all(c_snap.done) or c_snap.state is None:
+                hp = float(c_snap.payouts[hero_seat]) if hero_seat < len(c_snap.payouts) else 0.0
+                action_q[child.act_idx] = hp / max(big_blind, 1e-6)
+            else:
+                action_q[child.act_idx] = _dfs_recurse_child_batched(
+                    hand_idx=hand_idx,
+                    scratch_env=scratch_env,
+                    node_snap=c_snap,
+                    hero_seat=hero_seat,
+                    opp_stats_readonly=opp_stats_readonly,
+                    policy=policy,
+                    strategy=strategy,
+                    big_blind=big_blind,
+                    state_dim=state_dim,
+                    action_dim=action_dim,
+                    include_card_grid=include_card_grid,
+                    street_root_phase=phase,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    record_all_nodes=record_all_nodes,
+                    ring_out=ring_out,
+                    child_batch_size=child_batch_size,
+                    opp_step_batch_size=opp_step_batch_size,
+                    batch_chunk_size=batch_chunk_size,
+                    max_opp_steps=max_opp_steps,
+                )
+            child.snap = None  # type: ignore[assignment]
+        frontier.clear()
 
     if record_all_nodes or depth == 0:
         feat = game_state_to_features(
-            parent_snap.state,
+            state,
             state_dim=state_dim,
             hand_history=[],
             recent_k=8,
@@ -643,8 +694,6 @@ def _dfs_recurse(
             hand_idx=hand_idx,
         )
 
-    # Explicitly release snapshot references before returning up the DFS stack.
-    del parent_snap
     return strategy.reduce_node_value(action_q, valid_mask)
 
 
@@ -809,8 +858,11 @@ def generate_matchup_dataset(
     record_all_nodes: bool = True,
     batch_hands: int = 16,
     batch_chunk_size: int = 512,
+    child_batch_size: int = 64,
+    opp_step_batch_size: int = 256,
+    max_opp_steps: int = 64,
     ring_capacity_per_hand: int = 4096,
-    on_hand_ring: Optional[Callable[[OpponentSpec, int, TreeRingBuffer], None]] = None,
+    on_hand_ring: Optional[OnHandRingCallback] = None,
 ) -> Tuple[OpponentSpec, List[TreeTransition]]:
     rng = random.Random(seed)
     opp_spec = rng.choice(list(pool))
@@ -840,7 +892,8 @@ def generate_matchup_dataset(
     print(
         f"[DataGen] START opp={opp_spec.name} kind={opp_spec.kind} hands={hands_per_matchup} "
         f"strategy={strategy_name} record_all_nodes={record_all_nodes} "
-        f"max_depth={max_depth} mode=B_dealer_snap_pooled_env+DFS seed={seed}"
+        f"max_depth={max_depth} child_batch={child_batch_size} opp_batch={opp_step_batch_size} "
+        f"mode=B_dealer_snap_pooled_env+ChildBatchedDFS seed={seed}"
     )
 
     def _consume_hand(
@@ -947,6 +1000,10 @@ def generate_matchup_dataset(
                     max_depth=max_depth,
                     record_all_nodes=record_all_nodes,
                     ring_out=hand_ring,
+                    child_batch_size=child_batch_size,
+                    opp_step_batch_size=opp_step_batch_size,
+                    batch_chunk_size=batch_chunk_size,
+                    max_opp_steps=max_opp_steps,
                 )
                 del root_snap
                 _consume_hand(h, hand_ring=hand_ring)
@@ -1012,6 +1069,9 @@ def main() -> None:
     parser.add_argument("--max-nodes-per-hand", type=int, default=256, help="Kept for CLI compatibility; no truncation")
     parser.add_argument("--batch-hands", type=int, default=16)
     parser.add_argument("--batch-chunk-size", type=int, default=512)
+    parser.add_argument("--child-batch-size", type=int, default=64, help="Max children stepped per DFS frontier batch")
+    parser.add_argument("--opp-step-batch-size", type=int, default=256, help="Max opponent decisions per GPU wave")
+    parser.add_argument("--max-opp-steps", type=int, default=64)
     parser.add_argument("--ring-capacity-per-hand", type=int, default=4096)
     parser.add_argument("--root-only", action="store_true", help="Record only depth=0 root transitions")
     parser.add_argument("--workers", type=int, default=None)
@@ -1042,12 +1102,15 @@ def main() -> None:
         strategy_name=args.strategy,
         tau=args.tau,
         max_depth=args.max_depth,
-        max_nodes_per_hand=args.max_nodes_per_hand,
+        max_nodes_per_hand=args.max_nodes,
         workers=args.workers,
         seed=args.seed,
         record_all_nodes=not args.root_only,
         batch_hands=args.batch_hands,
         batch_chunk_size=args.batch_chunk_size,
+        child_batch_size=args.child_batch_size,
+        opp_step_batch_size=args.opp_step_batch_size,
+        max_opp_steps=args.max_opp_steps,
         ring_capacity_per_hand=args.ring_capacity_per_hand,
     )
 

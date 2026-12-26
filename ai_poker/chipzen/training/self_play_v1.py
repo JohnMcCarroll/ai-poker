@@ -844,7 +844,7 @@ class SelfPlayCoordinator:
 
 def parse_args() -> CoordinatorConfig:
     updates_per_hand = 2.0
-    hands_per_matchup = 200
+    hands_per_matchup = 50
     num_workers = 12
     inflight = 1
     max_depth = 6
