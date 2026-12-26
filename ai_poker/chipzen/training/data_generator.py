@@ -37,6 +37,115 @@ from DQNBot import (
 from HybridPokerQNet import HybridPokerQNet
 from RuleBots import ABCBot, CallingBot, ManiacBot, RandomBot
 
+# Cap reraises per street in tree search to prevent runaway betting wars.
+RERAISE_PER_STREET: int = 4
+RAISE_ACTION_START_IDX: int = 3
+
+
+@dataclass
+class _NodeBudget:
+    """Per-hand node budget for checkpoint (PolicySnap) tree search."""
+    remaining: int
+    max_depth: int
+
+    def can_expand(self, depth: int) -> bool:
+        return self.remaining > 0 and depth < self.max_depth
+
+    def consume(self, n: int = 1) -> int:
+        used = min(max(0, n), self.remaining)
+        self.remaining -= used
+        return used
+
+
+def _filter_reraise_cap(
+    candidate_actions: Sequence[int],
+    street_raises: int,
+    max_reraises_per_street: int = RERAISE_PER_STREET,
+    raise_start_idx: int = RAISE_ACTION_START_IDX,
+) -> List[int]:
+    """Drop raise/reraise actions once street_raises reaches the per-street cap."""
+    actions = list(candidate_actions)
+    if max_reraises_per_street < 0 or street_raises < max_reraises_per_street:
+        return actions
+    filtered = [a for a in actions if a < raise_start_idx]
+    return filtered if filtered else actions
+
+
+def _extract_street_raises(state: Any, fallback: int = 0) -> int:
+    """Best-effort extraction of current-street raise count from state."""
+    for attr in ("street_raises", "raises_this_street", "num_raises"):
+        val = getattr(state, attr, None)
+        if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+            return max(0, int(val))
+    return max(0, int(fallback))
+
+
+def _estimate_leaf_value_bb(
+    policy: _BatchedCheckpointPolicy,
+    state: Any,
+    payouts: Sequence[float],
+    hero_seat: int,
+    big_blind: float,
+) -> float:
+    """Fast non-recursive leaf estimate when node budget is exhausted."""
+    if state is None:
+        hp = float(payouts[hero_seat]) if hero_seat < len(payouts) else 0.0
+        return hp / max(big_blind, 1e-6)
+
+    # Prefer a batched Q-max estimate if available; otherwise fall back to pot/payout proxy.
+    model = getattr(policy, "model", None)
+    if model is not None:
+        try:
+            feat = game_state_to_features(
+                state,
+                state_dim=policy.state_dim,
+                hand_history=[],
+                recent_k=8,
+                opp_stats=None,
+                include_card_grid=policy.include_card_grid,
+            )
+            mask = compute_valid_action_mask(state, action_dim=policy.action_dim)
+            with torch.inference_mode():
+                x = torch.from_numpy(feat).unsqueeze(0).to(policy.device)
+                q = model(x).float().squeeze(0).cpu().numpy()
+            legal_q = q[mask]
+            if legal_q.size > 0:
+                return float(np.max(legal_q))
+        except Exception:
+            pass
+
+    hp = float(payouts[hero_seat]) if hero_seat < len(payouts) else 0.0
+    return hp / max(big_blind, 1e-6)
+
+
+def _prioritize_actions(
+    policy: _BatchedCheckpointPolicy,
+    state: Any,
+    candidate_actions: Sequence[int],
+    is_root: bool,
+) -> List[int]:
+    """Order actions by Q-value descending so tight budgets hit top branches first."""
+    if len(candidate_actions) <= 1 or is_root:
+        return list(candidate_actions)
+    model = getattr(policy, "model", None)
+    if model is None:
+        return list(candidate_actions)
+    try:
+        feat = game_state_to_features(
+            state,
+            state_dim=policy.state_dim,
+            hand_history=[],
+            recent_k=8,
+            opp_stats=None,
+            include_card_grid=policy.include_card_grid,
+        )
+        with torch.inference_mode():
+            x = torch.from_numpy(feat).unsqueeze(0).to(policy.device)
+            q = model(x).float().squeeze(0).cpu().numpy()
+        return sorted(candidate_actions, key=lambda a: float(q[a]) if a < len(q) else -1e9, reverse=True)
+    except Exception:
+        return list(candidate_actions)
+
 
 # ---------------------------------------------------------------------------
 # Data records, Ring Arrays & callbacks
@@ -113,21 +222,44 @@ class TreeRingBuffer:
         if other.size == 0:
             return
         if other.size < other.capacity and other.write_idx == other.size:
-            indices = np.arange(other.size)
+            segments = [(0, other.size)]
         else:
             start = other.write_idx
-            indices = (np.arange(other.size) + start) % other.capacity
+            first = min(other.size, other.capacity - start)
+            second = other.size - first
+            segments = [(start, start + first)]
+            if second > 0:
+                segments.append((0, second))
 
-        for idx in indices:
-            self.append(
-                state=other.states[idx],
-                legal_mask=other.legal_masks[idx],
-                action_targets=other.action_targets[idx],
-                best_action=int(other.best_actions[idx]),
-                depth=int(other.depths[idx]),
-                phase=ID_TO_PHASE[int(other.phases[idx]) % len(ID_TO_PHASE)],
-                hand_idx=int(other.hand_indices[idx]),
-            )
+        for seg_start, seg_end in segments:
+            n = seg_end - seg_start
+            if n <= 0:
+                continue
+            dst_start = self.write_idx
+            first_dst = min(n, self.capacity - dst_start)
+            second_dst = n - first_dst
+
+            for src_off, dst_off, count in (
+                (0, dst_start, first_dst),
+                (first_dst, 0, second_dst),
+            ):
+                if count <= 0:
+                    continue
+                s0 = seg_start + src_off
+                s1 = s0 + count
+                d0 = dst_off
+                d1 = d0 + count
+                self.states[d0:d1] = other.states[s0:s1]
+                self.legal_masks[d0:d1] = other.legal_masks[s0:s1]
+                self.action_targets[d0:d1] = other.action_targets[s0:s1]
+                self.best_actions[d0:d1] = other.best_actions[s0:s1]
+                self.depths[d0:d1] = other.depths[s0:s1]
+                self.phases[d0:d1] = other.phases[s0:s1]
+                self.hand_indices[d0:d1] = other.hand_indices[s0:s1]
+
+            self.write_idx = (self.write_idx + n) % self.capacity
+            self.size = min(self.capacity, self.size + n)
+            self.total_written += n
 
     def to_transitions(self, opponent_name: Optional[str] = None) -> List[TreeTransition]:
         opp = opponent_name if opponent_name is not None else self.opponent_name
@@ -245,6 +377,30 @@ class OpponentSpec:
     checkpoint_path: Optional[str] = None
 
 
+def _state_fingerprint(state: Any) -> Any:
+    if state is None:
+        return None
+    phase = getattr(state, "phase", None)
+    pot = getattr(state, "pot", None)
+    board = getattr(state, "board", None) or getattr(state, "community_cards", None)
+    hole = getattr(state, "hole_cards", None)
+    stacks = getattr(state, "stacks", None)
+    bets = getattr(state, "bets", None)
+    to_act = getattr(state, "action", None) or getattr(state, "actor", None)
+    try:
+        return (
+            phase,
+            to_act,
+            pot,
+            tuple(board) if isinstance(board, (list, tuple)) else board,
+            tuple(hole) if isinstance(hole, (list, tuple)) else hole,
+            tuple(stacks) if isinstance(stacks, (list, tuple)) else stacks,
+            tuple(bets) if isinstance(bets, (list, tuple)) else bets,
+        )
+    except TypeError:
+        return id(state)
+
+
 class _BatchedCheckpointPolicy:
     """Batched inference wrapper around a saved HybridPokerQNet snapshot."""
 
@@ -273,14 +429,38 @@ class _BatchedCheckpointPolicy:
         state_dict = ckpt.get("model_state_dict") or ckpt
         self.model.load_state_dict(state_dict, strict=False)
         self.model.eval()
+        self._cache: Dict[Any, int] = {}
 
     def decide_batch(
         self,
         states: Sequence[Any],
         chunk_size: int = 512,
     ) -> List[int]:
-        if not states:
+        n = len(states)
+        if n == 0:
             return []
+
+        results: List[int] = [0] * n
+        unique_keys: List[Any] = []
+        unique_states: List[Any] = []
+        key_to_positions: Dict[Any, List[int]] = {}
+
+        for i, st in enumerate(states):
+            key = _state_fingerprint(st)
+            cached = self._cache.get(key)
+            if cached is not None:
+                results[i] = cached
+                continue
+            if key not in key_to_positions:
+                key_to_positions[key] = [i]
+                unique_keys.append(key)
+                unique_states.append(st)
+            else:
+                key_to_positions[key].append(i)
+
+        if not unique_states:
+            return results
+
         feats = np.asarray(
             [
                 game_state_to_features(
@@ -291,27 +471,39 @@ class _BatchedCheckpointPolicy:
                     opp_stats=None,
                     include_card_grid=self.include_card_grid,
                 )
-                for st in states
+                for st in unique_states
             ],
             dtype=np.float32,
         )
         masks = np.asarray(
-            [compute_valid_action_mask(st, action_dim=self.action_dim) for st in states],
+            [compute_valid_action_mask(st, action_dim=self.action_dim) for st in unique_states],
             dtype=bool,
         )
 
-        best_indices: List[int] = []
         use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        chunk = max(1, int(chunk_size))
+        unique_best: List[int] = []
+
         with torch.inference_mode():
-            for start in range(0, len(states), max(1, chunk_size)):
-                end = min(start + max(1, chunk_size), len(states))
+            for start in range(0, len(unique_states), chunk):
+                end = min(start + chunk, len(unique_states))
                 x = torch.from_numpy(feats[start:end]).to(self.device, non_blocking=True)
+                m_t = torch.from_numpy(masks[start:end]).to(self.device, non_blocking=True)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                    q_vals = self.model(x).float().cpu().numpy()
-                m = masks[start:end]
-                masked_q = np.where(m, q_vals, -1e9)
-                best_indices.extend(int(i) for i in np.argmax(masked_q, axis=1))
-        return best_indices
+                    q_vals = self.model(x).float()
+                masked_q = torch.where(m_t, q_vals, torch.full_like(q_vals, -1e9))
+                best = torch.argmax(masked_q, dim=1).cpu().numpy()
+                unique_best.extend(int(v) for v in best)
+
+        if len(self._cache) > 16_384:
+            self._cache.clear()
+
+        for key, act_idx in zip(unique_keys, unique_best):
+            self._cache[key] = act_idx
+            for pos in key_to_positions[key]:
+                results[pos] = act_idx
+
+        return results
 
     def decide(self, state: Any) -> Action:
         idx = self.decide_batch([state])[0]
@@ -393,6 +585,22 @@ DEALER_ATTRS: Tuple[str, ...] = (
 )
 
 
+def _fast_clone_value(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, float, str, bytes)):
+        return val
+    if isinstance(val, list):
+        return [_fast_clone_value(x) for x in val]
+    if isinstance(val, tuple):
+        return tuple(_fast_clone_value(x) for x in val)
+    if isinstance(val, dict):
+        return {k: _fast_clone_value(v) for k, v in val.items()}
+    if isinstance(val, set):
+        return {_fast_clone_value(x) for x in val}
+    if isinstance(val, np.ndarray):
+        return val.copy()
+    return copy.deepcopy(val)
+
+
 @dataclass
 class DealerSnapshot:
     attrs: Dict[str, Any]
@@ -416,15 +624,12 @@ def capture_dealer_snapshot(
             if hasattr(dealer, attr):
                 val = getattr(dealer, attr)
                 if not callable(val):
-                    attrs[attr] = copy.deepcopy(val)
-    obs_copy = {
-        k: (copy.deepcopy(v) if isinstance(v, (list, dict, tuple, set)) else v)
-        for k, v in obs.items()
-    }
+                    attrs[attr] = _fast_clone_value(val)
+    obs_copy = {k: _fast_clone_value(v) for k, v in obs.items()}
     return DealerSnapshot(
         attrs=attrs,
         obs=obs_copy,
-        state=copy.deepcopy(state),
+        state=_fast_clone_value(state),
         done=tuple(bool(x) for x in done),
         payouts=tuple(float(x) for x in payouts),
     )
@@ -436,12 +641,12 @@ def restore_dealer_snapshot(scratch_env: ChipzenPokerEnv, snap: DealerSnapshot) 
         for attr, val in snap.attrs.items():
             if hasattr(dealer, attr):
                 try:
-                    setattr(dealer, attr, copy.deepcopy(val))
+                    setattr(dealer, attr, _fast_clone_value(val))
                 except Exception:
                     pass
     if hasattr(scratch_env, "_last_obs"):
         try:
-            scratch_env._last_obs = copy.deepcopy(snap.obs)
+            scratch_env._last_obs = _fast_clone_value(snap.obs)
         except Exception:
             pass
 
@@ -522,6 +727,7 @@ def _plan_hand_semi_dfs_checkpoint(
     action_dim: int,
     include_card_grid: bool,
     max_depth: int,
+    max_nodes_per_hand: int,
     record_all_nodes: bool,
     ring_out: TreeRingBuffer,
     child_batch_size: int = 64,
@@ -529,7 +735,9 @@ def _plan_hand_semi_dfs_checkpoint(
     batch_chunk_size: int = 512,
     max_opp_steps: int = 64,
 ) -> float:
-    """Exhaustive semi-DFS with child-batched opponent rollouts and pooled scratch_env."""
+    """Budgeted semi-DFS (NOT exhaustive) for checkpoint opponents."""
+    budget = _NodeBudget(remaining=max(1, int(max_nodes_per_hand)), max_depth=max(1, int(max_depth)))
+
     restore_dealer_snapshot(scratch_env, root_snap)
     root_frontier = [_FrontierChild(act_idx=-1, snap=root_snap)]
     _advance_frontier_opponents_batched(
@@ -546,6 +754,8 @@ def _plan_hand_semi_dfs_checkpoint(
         hp = float(advanced_root.payouts[hero_seat]) if hero_seat < len(advanced_root.payouts) else 0.0
         return hp / max(big_blind, 1e-6)
 
+    root_raises = _extract_street_raises(advanced_root.state, fallback=0)
+
     return _dfs_recurse_child_batched(
         hand_idx=hand_idx,
         scratch_env=scratch_env,
@@ -559,7 +769,9 @@ def _plan_hand_semi_dfs_checkpoint(
         action_dim=action_dim,
         include_card_grid=include_card_grid,
         street_root_phase=None,
+        street_raises=root_raises,
         depth=0,
+        budget=budget,
         max_depth=max_depth,
         record_all_nodes=record_all_nodes,
         ring_out=ring_out,
@@ -583,7 +795,9 @@ def _dfs_recurse_child_batched(
     action_dim: int,
     include_card_grid: bool,
     street_root_phase: Optional[str],
+    street_raises: int,
     depth: int,
+    budget: _NodeBudget,
     max_depth: int,
     record_all_nodes: bool,
     ring_out: TreeRingBuffer,
@@ -596,12 +810,17 @@ def _dfs_recurse_child_batched(
     state = node_snap.state
     payouts = node_snap.payouts
 
-    if all(done) or state is None or depth >= max_depth:
-        hp = float(payouts[hero_seat]) if hero_seat < len(payouts) else 0.0
-        return hp / max(big_blind, 1e-6)
+    if all(done) or state is None or not budget.can_expand(depth):
+        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind)
 
     phase = str(getattr(state, "phase", "preflop")).lower()
     is_root_of_street = street_root_phase != phase
+    current_street_raises = (
+        _extract_street_raises(state, fallback=0)
+        if is_root_of_street
+        else _extract_street_raises(state, fallback=street_raises)
+    )
+
     valid_mask = compute_valid_action_mask(state, action_dim=action_dim)
     candidate_actions = _soft_capped_actions(
         state=state,
@@ -609,9 +828,21 @@ def _dfs_recurse_child_batched(
         action_dim=action_dim,
         is_root_of_street=is_root_of_street,
     )
+    candidate_actions = _filter_reraise_cap(
+        candidate_actions=candidate_actions,
+        street_raises=current_street_raises,
+        max_reraises_per_street=RERAISE_PER_STREET,
+        raise_start_idx=RAISE_ACTION_START_IDX,
+    )
     if not candidate_actions:
-        hp = float(payouts[hero_seat]) if hero_seat < len(payouts) else 0.0
-        return hp / max(big_blind, 1e-6)
+        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind)
+
+    candidate_actions = _prioritize_actions(
+        policy=policy,
+        state=state,
+        candidate_actions=candidate_actions,
+        is_root=(depth == 0),
+    )
 
     action_q: Dict[int, float] = {}
     batch_cap = max(1, int(child_batch_size))
@@ -621,6 +852,14 @@ def _dfs_recurse_child_batched(
         frontier: List[_FrontierChild] = []
 
         for act_idx in chunk_actions:
+            if budget.remaining <= 0:
+                if depth == 0:
+                    action_q[act_idx] = _estimate_leaf_value_bb(
+                        policy, state, payouts, hero_seat, big_blind
+                    )
+                continue
+
+            budget.consume(1)
             restore_dealer_snapshot(scratch_env, node_snap)
             cz_act = action_index_to_chipzen(act_idx, state, action_dim=action_dim)
             b_obs, b_state, b_payouts, b_done = scratch_env.step_action(cz_act)
@@ -629,6 +868,9 @@ def _dfs_recurse_child_batched(
             child_snap = capture_dealer_snapshot(scratch_env, b_obs, b_state, b_done_list, b_payouts_list)
             finished = all(b_done_list) or b_state is None
             frontier.append(_FrontierChild(act_idx=act_idx, snap=child_snap, finished=finished))
+
+        if not frontier:
+            continue
 
         _advance_frontier_opponents_batched(
             scratch_env=scratch_env,
@@ -642,9 +884,25 @@ def _dfs_recurse_child_batched(
 
         for child in frontier:
             c_snap = child.snap
+            is_raise_action = child.act_idx >= RAISE_ACTION_START_IDX
+            next_street_raises = current_street_raises + (1 if is_raise_action else 0)
+            if c_snap.state is not None:
+                c_phase = str(getattr(c_snap.state, "phase", phase)).lower()
+                if c_phase != phase:
+                    next_street_raises = _extract_street_raises(c_snap.state, fallback=0)
+                else:
+                    next_street_raises = _extract_street_raises(
+                        c_snap.state, fallback=next_street_raises
+                    )
+
             if all(c_snap.done) or c_snap.state is None:
-                hp = float(c_snap.payouts[hero_seat]) if hero_seat < len(c_snap.payouts) else 0.0
-                action_q[child.act_idx] = hp / max(big_blind, 1e-6)
+                action_q[child.act_idx] = _estimate_leaf_value_bb(
+                    policy, c_snap.state, c_snap.payouts, hero_seat, big_blind
+                )
+            elif not budget.can_expand(depth + 1):
+                action_q[child.act_idx] = _estimate_leaf_value_bb(
+                    policy, c_snap.state, c_snap.payouts, hero_seat, big_blind
+                )
             else:
                 action_q[child.act_idx] = _dfs_recurse_child_batched(
                     hand_idx=hand_idx,
@@ -659,7 +917,9 @@ def _dfs_recurse_child_batched(
                     action_dim=action_dim,
                     include_card_grid=include_card_grid,
                     street_root_phase=phase,
+                    street_raises=next_street_raises,
                     depth=depth + 1,
+                    budget=budget,
                     max_depth=max_depth,
                     record_all_nodes=record_all_nodes,
                     ring_out=ring_out,
@@ -670,6 +930,9 @@ def _dfs_recurse_child_batched(
                 )
             child.snap = None  # type: ignore[assignment]
         frontier.clear()
+
+    if not action_q:
+        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind)
 
     if record_all_nodes or depth == 0:
         feat = game_state_to_features(
@@ -829,7 +1092,7 @@ def _run_rule_hand_worker(args: Tuple[Any, ...]) -> Tuple[int, List[TreeTransiti
         del parent_snap
         return val
 
-    _plan_rule_dfs(dict(obs), copy.deepcopy(state), list(done), list(payouts), None, 0)
+    _plan_rule_dfs(dict(obs), _fast_clone_value(state), list(done), list(payouts), None, 0)
     return hand_idx, ring.to_transitions(opp_spec.name)
 
 
@@ -861,6 +1124,7 @@ def generate_matchup_dataset(
     child_batch_size: int = 64,
     opp_step_batch_size: int = 256,
     max_opp_steps: int = 64,
+    checkpoint_device: str = "cpu",
     ring_capacity_per_hand: int = 4096,
     on_hand_ring: Optional[OnHandRingCallback] = None,
 ) -> Tuple[OpponentSpec, List[TreeTransition]]:
@@ -893,6 +1157,7 @@ def generate_matchup_dataset(
         f"[DataGen] START opp={opp_spec.name} kind={opp_spec.kind} hands={hands_per_matchup} "
         f"strategy={strategy_name} record_all_nodes={record_all_nodes} "
         f"max_depth={max_depth} child_batch={child_batch_size} opp_batch={opp_step_batch_size} "
+        f"ckpt_dev={checkpoint_device if opp_spec.kind == 'checkpoint' else 'rule'} "
         f"mode=B_dealer_snap_pooled_env+ChildBatchedDFS seed={seed}"
     )
 
@@ -945,11 +1210,15 @@ def generate_matchup_dataset(
     if opp_spec.kind == "checkpoint" and opp_spec.checkpoint_path:
         if on_hand_ring is None and on_hand_records is None and not retain_records:
             raise ValueError("At least one of on_hand_ring, on_hand_records, or retain_records must be enabled.")
+        ckpt_dev = torch.device(checkpoint_device)
+        if ckpt_dev.type == "cpu" and workers:
+            torch.set_num_threads(max(1, min(int(workers), os.cpu_count() or 1)))
         policy = _BatchedCheckpointPolicy(
             checkpoint_path=opp_spec.checkpoint_path,
             state_dim=state_dim,
             action_dim=action_dim,
             include_card_grid=include_card_grid,
+            device=ckpt_dev,
         )
         scratch_env = make_heads_up_holdem_env(
             start_stack=start_stack,
@@ -998,6 +1267,7 @@ def generate_matchup_dataset(
                     action_dim=action_dim,
                     include_card_grid=include_card_grid,
                     max_depth=max_depth,
+                    max_nodes_per_hand=max_nodes_per_hand,
                     record_all_nodes=record_all_nodes,
                     ring_out=hand_ring,
                     child_batch_size=child_batch_size,
@@ -1068,10 +1338,11 @@ def main() -> None:
     parser.add_argument("--max-depth", type=int, default=6)
     parser.add_argument("--max-nodes-per-hand", type=int, default=256, help="Kept for CLI compatibility; no truncation")
     parser.add_argument("--batch-hands", type=int, default=16)
-    parser.add_argument("--batch-chunk-size", type=int, default=512)
+    parser.add_argument("--batch-chunk-size", type=int, default=1024)
     parser.add_argument("--child-batch-size", type=int, default=64, help="Max children stepped per DFS frontier batch")
-    parser.add_argument("--opp-step-batch-size", type=int, default=256, help="Max opponent decisions per GPU wave")
+    parser.add_argument("--opp-step-batch-size", type=int, default=512, help="Max opponent decisions per GPU wave")
     parser.add_argument("--max-opp-steps", type=int, default=64)
+    parser.add_argument("--checkpoint-device", type=str, default="cpu", help="Device for PolicySnap planning (cpu or cuda)")
     parser.add_argument("--ring-capacity-per-hand", type=int, default=4096)
     parser.add_argument("--root-only", action="store_true", help="Record only depth=0 root transitions")
     parser.add_argument("--workers", type=int, default=None)
@@ -1102,7 +1373,7 @@ def main() -> None:
         strategy_name=args.strategy,
         tau=args.tau,
         max_depth=args.max_depth,
-        max_nodes_per_hand=args.max_nodes,
+        max_nodes_per_hand=args.max_nodes_per_hand,
         workers=args.workers,
         seed=args.seed,
         record_all_nodes=not args.root_only,
@@ -1111,6 +1382,7 @@ def main() -> None:
         child_batch_size=args.child_batch_size,
         opp_step_batch_size=args.opp_step_batch_size,
         max_opp_steps=args.max_opp_steps,
+        checkpoint_device=args.checkpoint_device,
         ring_capacity_per_hand=args.ring_capacity_per_hand,
     )
 
