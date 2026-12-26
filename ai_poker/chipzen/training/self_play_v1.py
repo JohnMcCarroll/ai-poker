@@ -7,11 +7,10 @@ import random
 import sys
 import threading
 import time
-from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -24,7 +23,10 @@ for _p in (str(_HERE), str(_REPO_ROOT)):
         sys.path.insert(0, _p)
 
 from data_generator import (
+    ID_TO_PHASE,
+    PHASE_TO_ID,
     OpponentSpec,
+    TreeRingBuffer,
     TreeTransition,
     generate_matchup_dataset,
 )
@@ -33,44 +35,222 @@ from HybridPokerQNet import HybridPokerQNet
 
 
 # ---------------------------------------------------------------------------
-# Thread-safe Replay Buffer
+# Thread-safe Ring-Array Replay Buffer
 # ---------------------------------------------------------------------------
 
 
 class ThreadSafeTreeBuffer:
-    def __init__(self, capacity: int = 100_000) -> None:
-        self.capacity = int(capacity)
-        self._buf: Deque[TreeTransition] = deque(maxlen=self.capacity)
+    def __init__(
+        self,
+        capacity: int = 100_000,
+        feature_dim: int = CARD_GRID_DIM + 81,
+        action_dim: int = ACTION_DIM,
+    ) -> None:
+        self.capacity = max(1, int(capacity))
+        self.feature_dim = int(feature_dim)
+        self.action_dim = int(action_dim)
+
+        self._states = np.empty((self.capacity, self.feature_dim), dtype=np.float32)
+        self._legal_masks = np.empty((self.capacity, self.action_dim), dtype=np.bool_)
+        self._action_targets = np.empty((self.capacity, self.action_dim), dtype=np.float32)
+        self._best_actions = np.empty((self.capacity,), dtype=np.int32)
+        self._depths = np.empty((self.capacity,), dtype=np.int16)
+        self._phases = np.empty((self.capacity,), dtype=np.uint8)
+        self._hand_indices = np.empty((self.capacity,), dtype=np.int32)
+
+        self._write_idx = 0
+        self._size = 0
         self._lock = threading.Lock()
         self._total_added = 0
 
+    def _append_unlocked(
+        self,
+        state: np.ndarray,
+        legal_mask: np.ndarray,
+        action_targets: np.ndarray,
+        best_action: int,
+        depth: int,
+        phase_id: int,
+        hand_idx: int,
+    ) -> None:
+        i = self._write_idx
+        self._states[i] = state
+        self._legal_masks[i] = legal_mask
+        self._action_targets[i] = action_targets
+        self._best_actions[i] = int(best_action)
+        self._depths[i] = int(depth)
+        self._phases[i] = int(phase_id)
+        self._hand_indices[i] = int(hand_idx)
+
+        self._write_idx = (i + 1) % self.capacity
+        if self._size < self.capacity:
+            self._size += 1
+        self._total_added += 1
+
+    def extend_ring(self, ring: TreeRingBuffer) -> int:
+        """Ingest a TreeRingBuffer directly without materializing TreeTransition objects."""
+        if ring is None or ring.size == 0:
+            with self._lock:
+                return self._size
+        if ring.size < ring.capacity and ring.write_idx == ring.size:
+            order = np.arange(ring.size)
+        else:
+            order = (np.arange(ring.size) + ring.write_idx) % ring.capacity
+
+        with self._lock:
+            for raw_idx in order:
+                idx = int(raw_idx)
+                self._append_unlocked(
+                    state=ring.states[idx],
+                    legal_mask=ring.legal_masks[idx],
+                    action_targets=ring.action_targets[idx],
+                    best_action=int(ring.best_actions[idx]),
+                    depth=int(ring.depths[idx]),
+                    phase_id=int(ring.phases[idx]),
+                    hand_idx=int(ring.hand_indices[idx]),
+                )
+            return self._size
+
     def extend(self, records: Sequence[TreeTransition]) -> int:
         if not records:
-            return 0
+            with self._lock:
+                return self._size
         with self._lock:
-            self._buf.extend(records)
-            self._total_added += len(records)
-            return len(self._buf)
+            for rec in records:
+                phase_id = PHASE_TO_ID.get(str(rec.phase or "preflop").lower(), 0)
+                self._append_unlocked(
+                    state=rec.state,
+                    legal_mask=rec.legal_mask,
+                    action_targets=rec.action_targets,
+                    best_action=rec.best_action,
+                    depth=rec.depth,
+                    phase_id=phase_id,
+                    hand_idx=rec.hand_idx,
+                )
+            return self._size
+
+    def sample_arrays(
+        self, batch_size: int
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        with self._lock:
+            if self._size < batch_size:
+                return None
+            idx = np.random.choice(self._size, size=batch_size, replace=False)
+            return (
+                self._states[idx].copy(),
+                self._legal_masks[idx].copy(),
+                self._action_targets[idx].copy(),
+            )
 
     def sample(self, batch_size: int) -> Optional[List[TreeTransition]]:
+        sampled = self.sample_arrays(batch_size)
+        if sampled is None:
+            return None
+        states, masks, targets = sampled
+        return [
+            TreeTransition(
+                state=states[i],
+                legal_mask=masks[i],
+                action_targets=targets[i],
+                best_action=int(np.argmax(targets[i])),
+                depth=0,
+                phase="preflop",
+                opponent_name="",
+                hand_idx=-1,
+            )
+            for i in range(batch_size)
+        ]
+
+    def export_ring_state(self) -> Dict[str, Any]:
         with self._lock:
-            if len(self._buf) < batch_size:
-                return None
-            return random.sample(self._buf, batch_size)
+            if self._size < self.capacity and self._write_idx == self._size:
+                order = np.arange(self._size)
+            else:
+                order = (np.arange(self._size) + self._write_idx) % self._size
+            return {
+                "capacity": self.capacity,
+                "feature_dim": self.feature_dim,
+                "action_dim": self.action_dim,
+                "size": self._size,
+                "total_added": self._total_added,
+                "states": self._states[order].copy(),
+                "legal_masks": self._legal_masks[order].copy(),
+                "action_targets": self._action_targets[order].copy(),
+                "best_actions": self._best_actions[order].copy(),
+                "depths": self._depths[order].copy(),
+                "phases": self._phases[order].copy(),
+                "hand_indices": self._hand_indices[order].copy(),
+            }
+
+    def load_ring_state(self, ring_state: Dict[str, Any]) -> None:
+        n = int(ring_state.get("size", 0))
+        keep = min(n, self.capacity)
+        with self._lock:
+            self._write_idx = 0
+            self._size = 0
+            self._total_added = int(ring_state.get("total_added", n))
+            if keep <= 0:
+                return
+            src_start = n - keep
+            self._states[:keep] = ring_state["states"][src_start : src_start + keep]
+            self._legal_masks[:keep] = ring_state["legal_masks"][src_start : src_start + keep]
+            self._action_targets[:keep] = ring_state["action_targets"][src_start : src_start + keep]
+            self._best_actions[:keep] = ring_state["best_actions"][src_start : src_start + keep]
+            self._depths[:keep] = ring_state["depths"][src_start : src_start + keep]
+            self._phases[:keep] = ring_state["phases"][src_start : src_start + keep]
+            self._hand_indices[:keep] = ring_state["hand_indices"][src_start : src_start + keep]
+            self._size = keep
+            self._write_idx = keep % self.capacity
 
     def export_records(self) -> List[TreeTransition]:
         with self._lock:
-            return list(self._buf)
+            if self._size < self.capacity and self._write_idx == self._size:
+                order = np.arange(self._size)
+            else:
+                order = (np.arange(self._size) + self._write_idx) % self._capacity if False else (np.arange(self._size) + self._write_idx) % max(self._size, 1)
+            out: List[TreeTransition] = []
+            for raw_idx in order:
+                i = int(raw_idx)
+                out.append(
+                    TreeTransition(
+                        state=self._states[i].copy(),
+                        legal_mask=self._legal_masks[i].copy(),
+                        action_targets=self._action_targets[i].copy(),
+                        best_action=int(self._best_actions[i]),
+                        depth=int(self._depths[i]),
+                        phase=ID_TO_PHASE[int(self._phases[i]) % len(ID_TO_PHASE)],
+                        opponent_name="",
+                        hand_idx=int(self._hand_indices[i]),
+                    )
+                )
+            return out
 
-    def load_records(self, records: Sequence[TreeTransition], total_added: Optional[int] = None) -> None:
+    def load_records(
+        self, records: Sequence[TreeTransition], total_added: Optional[int] = None
+    ) -> None:
+        kept = records[-self.capacity :]
         with self._lock:
-            self._buf.clear()
-            self._buf.extend(records[-self.capacity :])
-            self._total_added = int(total_added) if total_added is not None else len(self._buf)
+            self._write_idx = 0
+            self._size = 0
+            self._total_added = int(total_added) if total_added is not None else len(records)
+            for rec in kept:
+                phase_id = PHASE_TO_ID.get(str(rec.phase or "preflop").lower(), 0)
+                self._append_unlocked(
+                    state=rec.state,
+                    legal_mask=rec.legal_mask,
+                    action_targets=rec.action_targets,
+                    best_action=rec.best_action,
+                    depth=rec.depth,
+                    phase_id=phase_id,
+                    hand_idx=rec.hand_idx,
+                )
+                self._total_added -= 1
+            if total_added is not None:
+                self._total_added = int(total_added)
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._buf)
+            return self._size
 
     @property
     def total_added(self) -> int:
@@ -168,9 +348,9 @@ class CoordinatorConfig:
     batch_size: int = 128
     buffer_capacity: int = 100_000
     min_buffer_to_train: int = 512
-    target_train_steps: int = 0  # <= 0 means run indefinitely
-    updates_per_hand: float = 2.0  # tether model updates to streamed hands
-    max_update_debt: float = 64.0  # cap accumulated burst budget
+    target_train_steps: int = 0
+    updates_per_hand: float = 2.0
+    max_update_debt: float = 64.0
     log_interval: int = 25
     snapshot_interval: int = 100
     checkpoint_interval: int = 500
@@ -211,7 +391,12 @@ class SelfPlayCoordinator:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         self.metrics_path = self.cfg.output_dir / "metrics.jsonl"
 
-        self.buffer = ThreadSafeTreeBuffer(capacity=cfg.buffer_capacity)
+        feat_dim = (CARD_GRID_DIM if cfg.include_card_grid else 0) + cfg.tabular_dim
+        self.buffer = ThreadSafeTreeBuffer(
+            capacity=cfg.buffer_capacity,
+            feature_dim=feat_dim,
+            action_dim=cfg.action_dim,
+        )
         self.pool = OpponentPool(initial_specs=initial_pool, max_snapshots=cfg.max_pool_snapshots)
 
         self.model = HybridPokerQNet(
@@ -290,7 +475,7 @@ class SelfPlayCoordinator:
             "recent_losses": (losses or [])[-500:],
         }
         if self.cfg.save_buffer_in_checkpoint:
-            payload["buffer_records"] = self.buffer.export_records()
+            payload["buffer_ring"] = self.buffer.export_ring_state()
 
         self._atomic_torch_save(payload, ckpt_path)
         self._atomic_torch_save(payload, self.checkpoint_dir / "latest.pt")
@@ -315,7 +500,9 @@ class SelfPlayCoordinator:
         self._last_opp_name = str(counters.get("last_opp_name", "-"))
         self._last_checkpoint_step = self.train_steps
 
-        if "buffer_records" in payload:
+        if "buffer_ring" in payload:
+            self.buffer.load_ring_state(payload["buffer_ring"])
+        elif "buffer_records" in payload:
             self.buffer.load_records(
                 payload["buffer_records"],
                 total_added=counters.get("buffer_total_added"),
@@ -342,6 +529,24 @@ class SelfPlayCoordinator:
     def _append_metrics(self, row: Dict[str, Any]) -> None:
         with self.metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
+
+    def _on_hand_ring(
+        self,
+        opp_spec: OpponentSpec,
+        hand_idx: int,
+        hand_ring: TreeRingBuffer,
+    ) -> None:
+        if hand_ring is None or hand_ring.size == 0:
+            return
+        self.buffer.extend_ring(hand_ring)
+        with self._gen_lock:
+            self._streamed_hands += 1
+            self._last_opp_name = opp_spec.name
+            if self.cfg.updates_per_hand > 0:
+                self._update_budget = min(
+                    self.cfg.max_update_debt,
+                    self._update_budget + self.cfg.updates_per_hand,
+                )
 
     def _on_hand_records(
         self,
@@ -395,6 +600,7 @@ class SelfPlayCoordinator:
             workers=cfg.generator_workers,
             seed=job_seed,
             on_hand_records=self._on_hand_records,
+            on_hand_ring=self._on_hand_ring,
             retain_records=False,
         )
 
@@ -429,13 +635,10 @@ class SelfPlayCoordinator:
             return self._update_budget >= 1.0
 
     def _train_one_step(self) -> Optional[Tuple[float, float, float, float]]:
-        batch = self.buffer.sample(self.cfg.batch_size)
-        if batch is None:
+        sampled = self.buffer.sample_arrays(self.cfg.batch_size)
+        if sampled is None:
             return None
-
-        states = np.asarray([rec.state for rec in batch], dtype=np.float32)
-        masks = np.asarray([rec.legal_mask for rec in batch], dtype=bool)
-        targets = np.asarray([rec.action_targets for rec in batch], dtype=np.float32)
+        states, masks, targets = sampled
 
         if self.cfg.reward_clip_bb is not None:
             targets = np.clip(targets, -self.cfg.reward_clip_bb, self.cfg.reward_clip_bb)
@@ -642,28 +845,34 @@ class SelfPlayCoordinator:
 def parse_args() -> CoordinatorConfig:
     updates_per_hand = 2.0
     hands_per_matchup = 200
+    num_workers = 12
+    inflight = 1
+    max_depth = 6
+    max_nodes = 256
+    train_steps = 1000
+
     p = argparse.ArgumentParser(description="Coordinate parallel tree-target generation and DQN/QNet training.")
     p.add_argument("--tabular-dim", type=int, default=81)
     p.add_argument("--action-dim", type=int, default=ACTION_DIM)
     p.add_argument("--no-card-grid", action="store_true")
     p.add_argument("--hands-per-matchup", type=int, default=hands_per_matchup)
-    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--buffer-capacity", type=int, default=500_000)
     p.add_argument("--min-buffer", type=int, default=512)
-    p.add_argument("--train-steps", type=int, default=0, help="<= 0 runs indefinitely")
+    p.add_argument("--train-steps", type=int, default=train_steps, help="<= 0 runs indefinitely")
     p.add_argument("--updates-per-hand", type=float, default=updates_per_hand, help="Model updates budgeted per streamed hand")
     p.add_argument("--max-update-debt", type=float, default=64.0)
-    p.add_argument("--snapshot-interval", type=int, default=updates_per_hand*hands_per_matchup)
-    p.add_argument("--checkpoint-interval", type=int, default=updates_per_hand*hands_per_matchup)
+    p.add_argument("--snapshot-interval", type=int, default=int(updates_per_hand * hands_per_matchup))
+    p.add_argument("--checkpoint-interval", type=int, default=int(updates_per_hand * hands_per_matchup))
     p.add_argument("--no-save-buffer", action="store_true", help="Omit replay buffer from checkpoints")
     p.add_argument("--max-snapshots", type=int, default=32)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--strategy", default="bellman_max", choices=["bellman_max", "softmax", "mean"])
     p.add_argument("--tau", type=float, default=0.5)
-    p.add_argument("--max-depth", type=int, default=7)
-    p.add_argument("--max-nodes", type=int, default=512)
-    p.add_argument("--workers", type=int, default=DEFAULT_GEN_WORKERS)
-    p.add_argument("--inflight", type=int, default=4)
+    p.add_argument("--max-depth", type=int, default=max_depth)
+    p.add_argument("--max-nodes", type=int, default=max_nodes)
+    p.add_argument("--workers", type=int, default=num_workers)
+    p.add_argument("--inflight", type=int, default=inflight)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--output-dir", type=Path, default=Path("runs/coord_self_play"))
     p.add_argument("--resume", type=Path, default=None, help="Path to checkpoint .pt file")
@@ -705,11 +914,21 @@ def main() -> None:
         OpponentSpec(name="CallingBot", kind="rule"),
         OpponentSpec(name="ABCBot", kind="rule"),
         OpponentSpec(name="ManiacBot", kind="rule"),
-        OpponentSpec(name="RuleBot", kind="rule"),
+        OpponentSpec(name="RandomBot", kind="rule"),
     ]
     coord = SelfPlayCoordinator(cfg=cfg, initial_pool=initial_pool)
     coord.run()
 
 
 if __name__ == "__main__":
+    import cProfile
+    import pstats
+    profiler = cProfile.Profile()
+    profiler.enable()
+
     main()
+
+    profiler.disable()
+
+    stats = pstats.Stats(profiler).sort_stats("cumtime")
+    stats.print_stats(100)
