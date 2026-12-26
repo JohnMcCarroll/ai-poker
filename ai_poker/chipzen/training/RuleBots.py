@@ -24,17 +24,24 @@ _RANK_STR_TO_INT = {
     "A": 14,
 }
 
-_RAISE_POT_MULTIPLIERS = [0.1, 0.333, 0.5, 0.667, 1.0, 1.333, 1.5, 2.0, 3.0, 5.0]
+_RAISE_POT_MULTIPLIERS = (0.25, 0.5, 0.75, 1.0, 1.5, 3.0)  # maps to indices 3..8
+ALL_IN_ACTION_IDX = 9
 
 
 def chipzen_action_to_index(action: Action, state: GameState) -> int:
-    """Map a Chipzen Action back onto the closest discrete policy index [0..29]."""
+    """Map a Chipzen Action back onto the discrete policy index [0..9]."""
     to_call = int(
         getattr(state, "to_call", None)
         if getattr(state, "to_call", None) is not None
         else (getattr(state, "call_amount", 0) or 0)
     )
-    pot = max(int(getattr(state, "pot", 0) or 0), 1)
+    pot = max(float(getattr(state, "pot", 0) or 0), 1.0)
+    stack = float(
+        getattr(state, "your_stack", None)
+        if getattr(state, "your_stack", None) is not None
+        else (getattr(state, "stack", 0) or pot * 5.0)
+    )
+    max_raise = float(getattr(state, "max_raise", 0) or stack)
 
     kind_raw = (
         getattr(action, "kind", None)
@@ -45,26 +52,44 @@ def chipzen_action_to_index(action: Action, state: GameState) -> int:
     kind = str(kind_raw).lower().removeprefix("actionkind.").removeprefix("action.")
 
     if kind == "fold":
-        return random.choice([0])  # Fold bucket [0..9]
+        return 0
 
     if kind == "check" or (kind == "call" and to_call == 0):
-        return random.choice([1])  # Check/call bucket [10..19]
+        return 1
 
     if kind == "call":
-        return random.choice([2])
+        return 2
 
-    # Bet / raise bucket [20..29]: match closest pot-fraction multiplier
+    if kind in {"all_in", "allin", "jam", "shove"}:
+        return ALL_IN_ACTION_IDX
+
+    # Bet / raise bucket [3..9]
     amount = getattr(action, "amount", None)
     if amount is None:
         amount = getattr(action, "value", None)
-    target = float(amount) if amount is not None else float(getattr(state, "min_raise", 0) or 0)
-    ratio = target / float(pot)
+
+    if amount is None:
+        # If a bot emits a bare raise/bet with no amount, default to min-raise bucket
+        target = float(getattr(state, "min_raise", 0) or pot * _RAISE_POT_MULTIPLIERS[0])
+    else:
+        target = float(amount)
+
+    # Detect all-in / cap shoves using stack or max_raise tolerance (handles float/rounding)
+    jam_cap = min(stack, max_raise) if max_raise > 0 else stack
+    if jam_cap > 0 and target >= jam_cap * 0.98:
+        return ALL_IN_ACTION_IDX
+
+    ratio = target / pot
+    # Optional guard: if a bot overbets way past 3x pot (e.g. 5x+) when short-stacked/capped
+    if ratio > 4.0 and jam_cap <= pot * 4.0:
+        return ALL_IN_ACTION_IDX
 
     best_offset = min(
         range(len(_RAISE_POT_MULTIPLIERS)),
         key=lambda i: abs(_RAISE_POT_MULTIPLIERS[i] - ratio),
     )
-    return 2 + best_offset
+    return 3 + best_offset
+
 
 def _valid_action_names(state: GameState) -> set[str]:
     raw = getattr(state, "valid_actions", None) or []

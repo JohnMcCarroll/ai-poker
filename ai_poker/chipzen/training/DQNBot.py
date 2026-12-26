@@ -65,7 +65,7 @@ ACT_BET_RAISE = 3
 
 # NN size
 INPUT_DIM = 81
-ACTION_DIM = 13
+ACTION_DIM = 10
 HIDDEN_DIMS = [128]*5
 
 from collections import Counter
@@ -703,6 +703,7 @@ def action_index_to_chipzen(action_idx: int, state: GameState, action_dim: int =
     min_raise = int(getattr(state, "min_raise", 0) or 0)
     max_raise = int(getattr(state, "max_raise", 0) or 0)
     pot = int(getattr(state, "pot", 0) or 0)
+    stack = getattr(state, "your_stack", pot)
 
     can_raise = ("raise" in valid or "bet" in valid) and max_raise > to_call and min_raise > 0
 
@@ -731,25 +732,20 @@ def action_index_to_chipzen(action_idx: int, state: GameState, action_dim: int =
     # raise
     if can_raise:
         if action_idx == 3:
-            target = 0.1*pot
+            target = 0.25*pot
         if action_idx == 4:
-            target = 0.333*pot
-        if action_idx == 5:
             target = 0.5*pot
+        if action_idx == 5:
+            target = 0.75*pot
         if action_idx == 6:
-            target = 0.667*pot
-        if action_idx == 7:
             target = pot
-        if action_idx == 8:
-            target = 1.333*pot
-        if action_idx == 9:
+        if action_idx == 7:
             target = 1.5*pot
-        if action_idx == 10:
-            target = 2.0*pot
-        if action_idx == 11:
+        if action_idx == 8:
             target = 3.0*pot
-        if action_idx == 12:
-            target = 5.0*pot
+        if action_idx == 9:
+            # all in
+            target = stack
         return _make_raise_action(target, min_raise, max_raise)
 
     return passive_action()

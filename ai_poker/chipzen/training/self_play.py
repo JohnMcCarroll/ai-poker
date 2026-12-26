@@ -668,11 +668,11 @@ if __name__ == "__main__":
     state_dim = INPUT_DIM # num input features
     action_dim = ACTION_DIM
     hidden_dims = HIDDEN_DIMS
-    pool_size = 8
+    pool_size = 1
     updates_per_hand = 4
 
     ckpt_interval = 25
-    ckpt_path = "/home/john/projects/poker_ai/ai-poker/checkpoints/poker_dqn_ep_00050.pt"
+    ckpt_path = "/home/john/projects/poker_ai/ai-poker/checkpoints/poker_dqn_ep_00175.pt"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # device = "cpu"
