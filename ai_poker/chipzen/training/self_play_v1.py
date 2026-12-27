@@ -919,13 +919,16 @@ class SelfPlayCoordinator:
 
 
 def parse_args() -> CoordinatorConfig:
-    updates_per_hand = 2.0
-    hands_per_matchup = 50
-    num_workers = 12
-    inflight = 3
-    max_depth = 6   # test speed up with decreased tree depth, need to change code in data gen too
+    updates_per_hand = 10.0
+    hands_per_matchup = 300
+    num_workers = 6
+    inflight = 2
+    max_depth = 6
     max_nodes = 256
-    train_steps = 1000
+    train_steps = 0
+
+    # shorten planning and add 'hands' that start from flop, turn, and river*
+    # greedy policy until desired street
 
     p = argparse.ArgumentParser(description="Coordinate parallel tree-target generation and DQN/QNet training.")
     p.add_argument("--tabular-dim", type=int, default=81)
@@ -942,7 +945,7 @@ def parse_args() -> CoordinatorConfig:
     p.add_argument("--checkpoint-interval", type=int, default=int(updates_per_hand * hands_per_matchup))
     p.add_argument("--checkpoint-buffer-interval", type=int, default=int(updates_per_hand * hands_per_matchup))
     p.add_argument("--no-save-buffer", action="store_true", help="Omit replay buffer from checkpoints")
-    p.add_argument("--max-snapshots", type=int, default=32)
+    p.add_argument("--max-snapshots", type=int, default=16)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--strategy", default="bellman_max", choices=["bellman_max", "softmax", "mean"])
     p.add_argument("--tau", type=float, default=0.5)
