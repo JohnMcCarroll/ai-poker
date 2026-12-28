@@ -920,11 +920,11 @@ class SelfPlayCoordinator:
 
 def parse_args() -> CoordinatorConfig:
     updates_per_hand = 10.0
-    hands_per_matchup = 300
-    num_workers = 6
-    inflight = 2
+    hands_per_matchup = 500
+    num_workers = 12
+    inflight = 4
     max_depth = 6
-    max_nodes = 256
+    max_nodes = 512
     train_steps = 0
 
     # shorten planning and add 'hands' that start from flop, turn, and river*
@@ -945,7 +945,7 @@ def parse_args() -> CoordinatorConfig:
     p.add_argument("--checkpoint-interval", type=int, default=int(updates_per_hand * hands_per_matchup))
     p.add_argument("--checkpoint-buffer-interval", type=int, default=int(updates_per_hand * hands_per_matchup))
     p.add_argument("--no-save-buffer", action="store_true", help="Omit replay buffer from checkpoints")
-    p.add_argument("--max-snapshots", type=int, default=16)
+    p.add_argument("--max-snapshots", type=int, default=32)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--strategy", default="bellman_max", choices=["bellman_max", "softmax", "mean"])
     p.add_argument("--tau", type=float, default=0.5)

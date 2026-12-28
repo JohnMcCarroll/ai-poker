@@ -146,6 +146,133 @@ def _prioritize_actions(
     except Exception:
         return list(candidate_actions)
 
+def _sample_hero_q_biased_action(
+    policy: _BatchedCheckpointPolicy,
+    state: Any,
+    temperature: float = 1.0,
+    q_clip: float = 50.0,
+    rng: Optional[random.Random] = None,
+) -> int:
+    """Sample a legal hero action biased toward higher Q-values using the existing policy network."""
+    mask = compute_valid_action_mask(state, action_dim=policy.action_dim)
+    valid_indices = np.flatnonzero(mask)
+    if valid_indices.size == 0:
+        return 0
+    if valid_indices.size == 1:
+        return int(valid_indices[0])
+
+    model = getattr(policy, "model", None)
+    if model is None:
+        return int((rng or random).choice(valid_indices.tolist()))
+
+    feat = game_state_to_features(
+        state,
+        state_dim=policy.state_dim,
+        hand_history=[],
+        recent_k=8,
+        opp_stats=None,
+        include_card_grid=policy.include_card_grid,
+    )
+    with torch.inference_mode():
+        x = torch.from_numpy(feat).unsqueeze(0).to(policy.device)
+        q = model(x).float().squeeze(0).cpu().numpy()
+
+    legal_q = np.clip(q[valid_indices], -q_clip, q_clip)
+    scaled = (legal_q - np.max(legal_q)) / max(float(temperature), 1e-4)
+    probs = np.exp(scaled)
+    probs /= np.sum(probs)
+
+    if rng is not None:
+        # Deterministic sampling using Python's random.Random
+        r = rng.random()
+        cdf = np.cumsum(probs)
+        idx = int(np.searchsorted(cdf, r, side="right"))
+        idx = min(idx, len(valid_indices) - 1)
+        return int(valid_indices[idx])
+    return int(np.random.choice(valid_indices, p=probs))
+
+def _walk_to_target_street(
+    scratch_env: ChipzenPokerEnv,
+    root_snap: DealerSnapshot,
+    hero_seat: int,
+    policy: _BatchedCheckpointPolicy,
+    target_street_id: int,
+    hero_temperature: float = 1.0,
+    q_clip: float = 50.0,
+    max_walk_steps: int = 64,
+    rng: Optional[random.Random] = None,
+) -> DealerSnapshot:
+    """
+    Advance the hand to target_street_id using:
+      - Q-biased random sampling for hero
+      - Greedy argmax (policy.decide_batch) for opponent
+
+    If the hand ends or goes all-in before reaching target_street_id,
+    returns the root snapshot of the street where that occurred.
+    """
+    if target_street_id <= 0 or all(root_snap.done) or root_snap.state is None:
+        return root_snap
+
+    restore_dealer_snapshot(scratch_env, root_snap)
+    curr_snap = root_snap
+
+    init_phase = str(getattr(curr_snap.state, "phase", "preflop")).lower()
+    curr_street_id = _phase_to_id(init_phase)
+    last_street_root_snap = curr_snap
+
+    for _ in range(max_walk_steps):
+        if all(curr_snap.done) or curr_snap.state is None:
+            # Hand terminated early (fold / all-in runout).
+            # Return the root of the street where it happened so planning starts there.
+            return last_street_root_snap
+
+        phase = str(getattr(curr_snap.state, "phase", "preflop")).lower()
+        phase_id = _phase_to_id(phase)
+
+        if phase_id != curr_street_id:
+            curr_street_id = phase_id
+            last_street_root_snap = curr_snap
+
+        if curr_street_id >= target_street_id:
+            return curr_snap
+
+        actor = int(curr_snap.obs.get("action", -1))
+        if actor < 0:
+            # No active actor (e.g., all-in runout dealing board cards).
+            return last_street_root_snap
+
+        if actor == hero_seat:
+            act_idx = _sample_hero_q_biased_action(
+                policy=policy,
+                state=curr_snap.state,
+                temperature=hero_temperature,
+                q_clip=q_clip,
+                rng=rng,
+            )
+        else:
+            # Greedy opponent selection reusing the existing batched policy
+            act_idx = policy.decide_batch([curr_snap.state])[0]
+
+        cz_act = action_index_to_chipzen(
+            act_idx, curr_snap.state, action_dim=policy.action_dim
+        )
+        obs, state, payouts, done = scratch_env.step_action(cz_act)
+        done_list = list(done) if isinstance(done, (list, tuple)) else [bool(done)]
+        payouts_list = (
+            list(payouts) if isinstance(payouts, (list, tuple)) else [float(payouts)]
+        )
+        next_snap = capture_dealer_snapshot(
+            scratch_env, obs, state, done_list, payouts_list
+        )
+
+        # Detect all-in termination: if the step ended the hand or left no valid actor
+        # before reaching target_street, fall back to this street's root snapshot.
+        if all(done_list) or state is None or int(next_snap.obs.get("action", -1)) < 0:
+            return last_street_root_snap
+
+        curr_snap = next_snap
+
+    return last_street_root_snap
 
 # ---------------------------------------------------------------------------
 # Data records, Ring Arrays & callbacks
@@ -734,12 +861,33 @@ def _plan_hand_semi_dfs_checkpoint(
     opp_step_batch_size: int = 256,
     batch_chunk_size: int = 512,
     max_opp_steps: int = 64,
+    target_street_id: Optional[int] = None,
+    walk_in_temperature: float = 1.0,
+    rng: Optional[random.Random] = None,
 ) -> float:
     """Budgeted semi-DFS (NOT exhaustive) for checkpoint opponents."""
     budget = _NodeBudget(remaining=max(1, int(max_nodes_per_hand)), max_depth=max(1, int(max_depth)))
 
-    restore_dealer_snapshot(scratch_env, root_snap)
-    root_frontier = [_FrontierChild(act_idx=-1, snap=root_snap)]
+    # Uniformly pick a starting street if not explicitly provided
+    chosen_street_id = (
+        int(target_street_id)
+        if target_street_id is not None
+        else (rng or random).randrange(len(ID_TO_PHASE))
+    )
+
+    # Walk through earlier streets before handing off to tree search
+    start_snap = _walk_to_target_street(
+        scratch_env=scratch_env,
+        root_snap=root_snap,
+        hero_seat=hero_seat,
+        policy=policy,
+        target_street_id=chosen_street_id,
+        hero_temperature=walk_in_temperature,
+        rng=rng,
+    )
+
+    restore_dealer_snapshot(scratch_env, start_snap)
+    root_frontier = [_FrontierChild(act_idx=-1, snap=start_snap)]
     _advance_frontier_opponents_batched(
         scratch_env=scratch_env,
         frontier=root_frontier,
