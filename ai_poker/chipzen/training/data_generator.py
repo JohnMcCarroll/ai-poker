@@ -866,7 +866,10 @@ def _plan_hand_semi_dfs_checkpoint(
     rng: Optional[random.Random] = None,
 ) -> float:
     """Budgeted semi-DFS (NOT exhaustive) for checkpoint opponents."""
-    budget = _NodeBudget(remaining=max(1, int(max_nodes_per_hand)), max_depth=max(1, int(max_depth)))
+    budget = _NodeBudget(
+        remaining=max(1, int(max_nodes_per_hand)),
+        max_depth=max(1, int(max_depth)),
+    )
 
     # Uniformly pick a starting street if not explicitly provided
     chosen_street_id = (
@@ -876,7 +879,7 @@ def _plan_hand_semi_dfs_checkpoint(
     )
 
     # Walk through earlier streets before handing off to tree search
-    start_snap = _walk_to_target_street(
+    walk_res = _walk_to_target_street(
         scratch_env=scratch_env,
         root_snap=root_snap,
         hero_seat=hero_seat,
@@ -885,26 +888,36 @@ def _plan_hand_semi_dfs_checkpoint(
         hero_temperature=walk_in_temperature,
         rng=rng,
     )
+    start_snap = walk_res.snap
 
     restore_dealer_snapshot(scratch_env, start_snap)
-    root_frontier = [_FrontierChild(act_idx=-1, snap=start_snap)]
-    _advance_frontier_opponents_batched(
-        scratch_env=scratch_env,
-        frontier=root_frontier,
-        hero_seat=hero_seat,
-        policy=policy,
-        max_opp_steps=max_opp_steps,
-        opp_step_batch_size=opp_step_batch_size,
-        batch_chunk_size=batch_chunk_size,
-    )
-    advanced_root = root_frontier[0].snap
+    if walk_res.hit_early_terminal:
+        # Preserve the pre-shove/street-root decision node so hero's actions can be branched
+        advanced_root = start_snap
+    else:
+        root_frontier = [_FrontierChild(act_idx=-1, snap=start_snap)]
+        _advance_frontier_opponents_batched(
+            scratch_env=scratch_env,
+            frontier=root_frontier,
+            hero_seat=hero_seat,
+            policy=policy,
+            max_opp_steps=max_opp_steps,
+            opp_step_batch_size=opp_step_batch_size,
+            batch_chunk_size=batch_chunk_size,
+        )
+        advanced_root = root_frontier[0].snap
+
     if all(advanced_root.done) or advanced_root.state is None:
-        hp = float(advanced_root.payouts[hero_seat]) if hero_seat < len(advanced_root.payouts) else 0.0
+        hp = (
+            float(advanced_root.payouts[hero_seat])
+            if hero_seat < len(advanced_root.payouts)
+            else 0.0
+        )
         return hp / max(big_blind, 1e-6)
 
     root_raises = _extract_street_raises(advanced_root.state, fallback=0)
 
-    return _dfs_recurse_child_batched(
+    root_val, tied_paths = _dfs_recurse_child_batched(
         hand_idx=hand_idx,
         scratch_env=scratch_env,
         node_snap=advanced_root,
@@ -928,6 +941,72 @@ def _plan_hand_semi_dfs_checkpoint(
         batch_chunk_size=batch_chunk_size,
         max_opp_steps=max_opp_steps,
     )
+
+    seen_keys = set()
+    for path in tied_paths:
+        for rec in path:
+            key = (rec.depth, rec.best_action, rec.state.tobytes())
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            _append_pending_record(ring_out, rec, hand_idx=hand_idx)
+
+    return root_val
+
+
+@dataclass
+class _PendingRecord:
+    state: np.ndarray
+    legal_mask: np.ndarray
+    action_targets: np.ndarray
+    best_action: int
+    depth: int
+    phase: str
+
+
+def _append_pending_record(
+    ring_out: TreeRingBuffer,
+    rec: _PendingRecord,
+    hand_idx: int,
+) -> None:
+    ring_out.append(
+        state=rec.state,
+        legal_mask=rec.legal_mask,
+        action_targets=rec.action_targets,
+        best_action=int(rec.best_action),
+        depth=int(rec.depth),
+        phase=rec.phase,
+        hand_idx=int(hand_idx),
+    )
+
+def _collect_tied_best_paths(
+    my_rec: _PendingRecord,
+    action_q: Dict[int, float],
+    child_paths_by_action: Dict[int, List[List[_PendingRecord]]],
+    tie_tol: float = 1e-6,
+    max_paths: int = 16,
+) -> Tuple[int, List[List[_PendingRecord]]]:
+    """Return (primary_best_action, all_tied_best_paths) rooted at my_rec."""
+    best_val = max(action_q.values())
+    tied_actions = [
+        act_idx
+        for act_idx, q_val in action_q.items()
+        if q_val >= best_val - tie_tol
+    ]
+    tied_actions.sort()
+    primary_best = tied_actions[0]
+
+    paths: List[List[_PendingRecord]] = []
+    for act_idx in tied_actions:
+        sub_paths = child_paths_by_action.get(act_idx)
+        if not sub_paths:
+            sub_paths = [[]]
+        for sub_path in sub_paths:
+            paths.append([my_rec] + sub_path)
+            if len(paths) >= max_paths:
+                return primary_best, paths
+
+    return primary_best, paths
 
 
 def _dfs_recurse_child_batched(
@@ -953,13 +1032,15 @@ def _dfs_recurse_child_batched(
     opp_step_batch_size: int,
     batch_chunk_size: int,
     max_opp_steps: int,
-) -> float:
+    tie_tol: float = 1e-6,
+    max_tied_paths: int = 16,
+) -> Tuple[float, List[List[_PendingRecord]]]:
     done = node_snap.done
     state = node_snap.state
     payouts = node_snap.payouts
 
     if all(done) or state is None or not budget.can_expand(depth):
-        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind)
+        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind), []
 
     phase = str(getattr(state, "phase", "preflop")).lower()
     is_root_of_street = street_root_phase != phase
@@ -983,7 +1064,7 @@ def _dfs_recurse_child_batched(
         raise_start_idx=RAISE_ACTION_START_IDX,
     )
     if not candidate_actions:
-        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind)
+        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind), []
 
     candidate_actions = _prioritize_actions(
         policy=policy,
@@ -993,6 +1074,7 @@ def _dfs_recurse_child_batched(
     )
 
     action_q: Dict[int, float] = {}
+    child_paths_by_action: Dict[int, List[List[_PendingRecord]]] = {}
     batch_cap = max(1, int(child_batch_size))
 
     for start in range(0, len(candidate_actions), batch_cap):
@@ -1005,6 +1087,7 @@ def _dfs_recurse_child_batched(
                     action_q[act_idx] = _estimate_leaf_value_bb(
                         policy, state, payouts, hero_seat, big_blind
                     )
+                    child_paths_by_action[act_idx] = [[]]
                 continue
 
             budget.consume(1)
@@ -1012,8 +1095,12 @@ def _dfs_recurse_child_batched(
             cz_act = action_index_to_chipzen(act_idx, state, action_dim=action_dim)
             b_obs, b_state, b_payouts, b_done = scratch_env.step_action(cz_act)
             b_done_list = list(b_done) if isinstance(b_done, (list, tuple)) else [bool(b_done)]
-            b_payouts_list = list(b_payouts) if isinstance(b_payouts, (list, tuple)) else [float(b_payouts)]
-            child_snap = capture_dealer_snapshot(scratch_env, b_obs, b_state, b_done_list, b_payouts_list)
+            b_payouts_list = (
+                list(b_payouts) if isinstance(b_payouts, (list, tuple)) else [float(b_payouts)]
+            )
+            child_snap = capture_dealer_snapshot(
+                scratch_env, b_obs, b_state, b_done_list, b_payouts_list
+            )
             finished = all(b_done_list) or b_state is None
             frontier.append(_FrontierChild(act_idx=act_idx, snap=child_snap, finished=finished))
 
@@ -1043,16 +1130,13 @@ def _dfs_recurse_child_batched(
                         c_snap.state, fallback=next_street_raises
                     )
 
-            if all(c_snap.done) or c_snap.state is None:
+            if all(c_snap.done) or c_snap.state is None or not budget.can_expand(depth + 1):
                 action_q[child.act_idx] = _estimate_leaf_value_bb(
                     policy, c_snap.state, c_snap.payouts, hero_seat, big_blind
                 )
-            elif not budget.can_expand(depth + 1):
-                action_q[child.act_idx] = _estimate_leaf_value_bb(
-                    policy, c_snap.state, c_snap.payouts, hero_seat, big_blind
-                )
+                child_paths_by_action[child.act_idx] = [[]]
             else:
-                action_q[child.act_idx] = _dfs_recurse_child_batched(
+                c_val, c_paths = _dfs_recurse_child_batched(
                     hand_idx=hand_idx,
                     scratch_env=scratch_env,
                     node_snap=c_snap,
@@ -1075,37 +1159,59 @@ def _dfs_recurse_child_batched(
                     opp_step_batch_size=opp_step_batch_size,
                     batch_chunk_size=batch_chunk_size,
                     max_opp_steps=max_opp_steps,
+                    tie_tol=tie_tol,
+                    max_tied_paths=max_tied_paths,
                 )
+                action_q[child.act_idx] = c_val
+                child_paths_by_action[child.act_idx] = c_paths if c_paths else [[]]
+
             child.snap = None  # type: ignore[assignment]
         frontier.clear()
 
     if not action_q:
-        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind)
+        return _estimate_leaf_value_bb(policy, state, payouts, hero_seat, big_blind), []
 
-    if record_all_nodes or depth == 0:
-        feat = game_state_to_features(
-            state,
-            state_dim=state_dim,
-            hand_history=[],
-            recent_k=8,
-            opp_stats=opp_stats_readonly,
-            include_card_grid=include_card_grid,
-        )
-        targets = np.zeros(action_dim, dtype=np.float32)
-        for idx, q_val in action_q.items():
+    feat = game_state_to_features(
+        state,
+        state_dim=state_dim,
+        hand_history=[],
+        recent_k=8,
+        opp_stats=opp_stats_readonly,
+        include_card_grid=include_card_grid,
+    )
+    targets = np.zeros(action_dim, dtype=np.float32)
+    for idx, q_val in action_q.items():
+        if 0 <= idx < action_dim:
             targets[idx] = float(q_val)
-        best_action = max(action_q.items(), key=lambda kv: kv[1])[0]
-        ring_out.append(
-            state=feat,
-            legal_mask=valid_mask.astype(np.bool_),
-            action_targets=targets,
-            best_action=int(best_action),
-            depth=depth,
-            phase=phase,
-            hand_idx=hand_idx,
-        )
 
-    return strategy.reduce_node_value(action_q, valid_mask)
+    legal_mask_bool = valid_mask.astype(np.bool_)
+    best_val = max(action_q.values())
+    tied_best_actions = [
+        act_idx for act_idx, q_val in action_q.items() if q_val >= best_val - tie_tol
+    ]
+    primary_best = min(tied_best_actions)
+
+    my_rec = _PendingRecord(
+        state=feat,
+        legal_mask=legal_mask_bool,
+        action_targets=targets,
+        best_action=int(primary_best),
+        depth=depth,
+        phase=phase,
+    )
+
+    _, tied_paths = _collect_tied_best_paths(
+        my_rec=my_rec,
+        action_q=action_q,
+        child_paths_by_action=child_paths_by_action,
+        tie_tol=tie_tol,
+        max_paths=max_tied_paths,
+    )
+
+    if record_all_nodes and depth > 0:
+        _append_pending_record(ring_out, my_rec, hand_idx=hand_idx)
+
+    return strategy.reduce_node_value(action_q, valid_mask), tied_paths
 
 
 # ---------------------------------------------------------------------------
