@@ -1266,7 +1266,7 @@ def generate_matchup_dataset(
     seed: int = 42,
     on_hand_records: Optional[OnHandRecordsCallback] = None,
     retain_records: bool = True,
-    record_all_nodes: bool = True,
+    record_all_nodes: bool = False,
     batch_hands: int = 16,
     batch_chunk_size: int = 512,
     child_batch_size: int = 64,

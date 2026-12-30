@@ -919,12 +919,12 @@ class SelfPlayCoordinator:
 
 
 def parse_args() -> CoordinatorConfig:
-    updates_per_hand = 10.0
+    updates_per_hand = 5.0
     hands_per_matchup = 500
-    num_workers = 12
-    inflight = 4
+    num_workers = 10
+    inflight = 2
     max_depth = 6
-    max_nodes = 512
+    max_nodes = 256
     train_steps = 0
 
     # shorten planning and add 'hands' that start from flop, turn, and river*

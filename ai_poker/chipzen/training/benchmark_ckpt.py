@@ -23,6 +23,8 @@ from DQNBot import (
 )
 from RuleBots import ABCBot, CallingBot, ManiacBot, RandomBot
 
+from HybridPokerQNet import HybridPokerQNet
+
 
 _ACTION_BUCKETS: List[Tuple[str, range]] = [
     ("fold (0)", range(0, 1)),
@@ -511,6 +513,92 @@ def _seed_everything(seed: int, deterministic_torch: bool = False) -> None:
         torch.backends.cudnn.benchmark = False
         torch.use_deterministic_algorithms(True, warn_only=True)
 
+
+def _infer_tabular_dim_from_state_dict(
+    state_dict: Dict[str, Any],
+    fallback: int = 81,
+) -> int:
+    """Infer tabular_dim from HybridPokerQNet's first linear/MLP weight tensor if present."""
+    # for key in (
+    #     "tabular_net.0.weight",
+    #     "mlp.0.weight",
+    #     "trunk.0.weight",
+    #     "fc1.weight",
+    # ):
+    #     tensor = state_dict.get(key)
+    #     if isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
+    #         return int(tensor.shape[1])
+    # for key, tensor in state_dict.items():
+    #     if key.endswith(".weight") and isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
+    #         # First 2D weight in a hybrid net is often [hidden, card_grid + tabular] or [hidden, tabular]
+    #         in_features = int(tensor.shape[1])
+    #         if in_features > CARD_GRID_DIM:
+    #             return in_features - CARD_GRID_DIM
+    #         return in_features
+    return int(fallback)
+
+
+def _load_checkpoint_model(
+    checkpoint_path: str,
+    device: torch.device,
+) -> Tuple[nn.Module, int, int, bool, str]:
+    """Load either legacy load_poker_net checkpoints or newer HybridPokerQNet snapshots."""
+    ckpt = torch.load(checkpoint_path, map_location=str(device), weights_only=False)
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Unexpected checkpoint format in {checkpoint_path}: {type(ckpt)}")
+
+    raw_state_dict = ckpt.get("model_state_dict") or ckpt.get("state_dict")
+    has_wrapped_weights = isinstance(raw_state_dict, dict)
+    state_dict: Dict[str, Any] = raw_state_dict if has_wrapped_weights else ckpt
+
+    model_type = str(ckpt.get("model_type", "")).lower().strip()
+    is_hybrid_ckpt = (
+        model_type == "hybrid"
+        or bool(ckpt.get("include_card_grid", False))
+        or "hidden_dims" in ckpt
+        or (has_wrapped_weights and "state_dim" not in ckpt)
+    )
+
+    action_dim = int(ckpt.get("action_dim", ACTION_DIM))
+    include_card_grid = bool(ckpt.get("include_card_grid", is_hybrid_ckpt))
+
+    if "tabular_dim" in ckpt:
+        state_dim = int(ckpt["tabular_dim"])
+        print('in ckpt')
+    elif "state_dim" in ckpt:
+        raw_state_dim = int(ckpt["state_dim"])
+        state_dim = max(1, raw_state_dim - CARD_GRID_DIM) if include_card_grid and raw_state_dim > CARD_GRID_DIM else raw_state_dim
+        print('state dim in ckpt')
+    else:
+        state_dim = _infer_tabular_dim_from_state_dict(state_dict, fallback=81)
+        print('we infer')
+
+    if is_hybrid_ckpt:
+        hidden_dims = list(ckpt.get("hidden_dims") or [128, 128])
+        model = HybridPokerQNet(
+            tabular_dim=state_dim,
+            action_dim=action_dim,
+            hidden_dims=hidden_dims,
+        ).to(device)
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        if missing or unexpected:
+            print(
+                f"[warn] HybridPokerQNet load_state_dict: "
+                f"missing={len(missing)}, unexpected={len(unexpected)}"
+            )
+        model.eval()
+        return model, state_dim, action_dim, include_card_grid, "hybrid"
+
+    # Legacy checkpoints only
+    model, loaded_ckpt = load_poker_net(checkpoint_path, map_location=str(device), device=device)
+    model_type = str(loaded_ckpt.get("model_type", "mlp")).lower().strip()
+    state_dim = int(loaded_ckpt.get("tabular_dim", state_dim))
+    action_dim = int(loaded_ckpt.get("action_dim", action_dim))
+    include_card_grid = bool(loaded_ckpt.get("include_card_grid", model_type == "hybrid"))
+    model.eval()
+    return model, state_dim, action_dim, include_card_grid, model_type
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark saved DQN poker checkpoint.")
     parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
@@ -528,12 +616,21 @@ def main() -> None:
         else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
 
-    model, ckpt = load_poker_net(args.checkpoint, map_location=str(device), device=device)
-    model_type = str(ckpt.get("model_type", "mlp")).lower().strip()
-    include_card_grid = model_type == "hybrid"
-    state_dim = int(ckpt.get("tabular_dim", 81))
+    # model, ckpt = load_poker_net(args.checkpoint, map_location=str(device), device=device)
+    model, state_dim, action_dim, include_card_grid, model_type = _load_checkpoint_model(
+        args.checkpoint,
+        device=device,
+    )
+    print(
+        f"Loaded {args.checkpoint} "
+        f"(type={model_type}, state_dim={state_dim}, action_dim={action_dim}, "
+        f"include_card_grid={include_card_grid}, device={device})"
+    )
+    # model_type = str(ckpt.get("model_type", "mlp")).lower().strip()
+    # include_card_grid = model_type == "hybrid"
+    # state_dim = int(ckpt.get("tabular_dim", 81))
     # print(ckpt.keys())
-    action_dim = int(ckpt.get("action_dim", ACTION_DIM))
+    # action_dim = int(ckpt.get("action_dim", ACTION_DIM))
 
     _seed_everything(args.seed, False)
     rng = random.Random(args.seed)
