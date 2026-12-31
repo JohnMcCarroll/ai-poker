@@ -888,10 +888,15 @@ def _plan_hand_semi_dfs_checkpoint(
         hero_temperature=walk_in_temperature,
         rng=rng,
     )
-    start_snap = walk_res.snap
+    if isinstance(walk_res, DealerSnapshot):
+        start_snap = walk_res
+        hit_early_terminal = False
+    else:
+        start_snap = walk_res.snap
+        hit_early_terminal = bool(getattr(walk_res, "hit_early_terminal", False))
 
     restore_dealer_snapshot(scratch_env, start_snap)
-    if walk_res.hit_early_terminal:
+    if hit_early_terminal:
         # Preserve the pre-shove/street-root decision node so hero's actions can be branched
         advanced_root = start_snap
     else:

@@ -34,7 +34,7 @@ from data_generator import (
 )
 from DQNBot import ACTION_DIM, CARD_GRID_DIM
 from HybridPokerQNet import HybridPokerQNet
-
+import traceback
 
 # ---------------------------------------------------------------------------
 # Thread-safe Ring-Array Replay Buffer
@@ -770,7 +770,8 @@ class SelfPlayCoordinator:
                         f"streamed_hands={self._streamed_hands} budget={self._update_budget:.1f}"
                     )
                 except Exception as exc:
-                    print(f"[Gen][WARN] Matchup generation failed: {exc}")
+                    tb = "".join(traceback.format_tb(exc.__traceback__))
+                    print(f"[Gen][WARN] Matchup generation failed: {exc}\n{tb}")
             else:
                 still_running.append(fut)
         return still_running
